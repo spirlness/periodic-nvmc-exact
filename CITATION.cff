@@ -1,8 +1,7 @@
 cff-version: 1.2.0
 message: >-
   If you use this software in your research, please cite it using the metadata
-  below. (Anonymous double-blind review release; full author list and paper DOI
-  will be added upon publication.)
+  below.
 title: >-
   periodic-nvmc-exact: Smooth, Exact, and Low-Memory Periodic Neural Network
   Variational Monte Carlo in JAX
@@ -10,8 +9,11 @@ version: 0.2.0
 date-released: "2026-12-22"
 license: MIT
 type: software
+repository-code: "https://github.com/spirlness/periodic-nvmc-exact"
+url: "https://github.com/spirlness/periodic-nvmc-exact"
 authors:
-  - name: Anonymous Authors
+  - family-names: Li
+    given-names: Fuming
 keywords:
   - quantum Monte Carlo
   - variational Monte Carlo

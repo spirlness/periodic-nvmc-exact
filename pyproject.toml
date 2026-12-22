@@ -10,7 +10,7 @@ readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
 authors = [
-    {name = "Anonymous Authors"},
+    {name = "Fuming Li"},
 ]
 keywords = [
     "quantum-monte-carlo",
@@ -39,6 +39,11 @@ dependencies = [
     "scipy>=1.11",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/spirlness/periodic-nvmc-exact"
+Repository = "https://github.com/spirlness/periodic-nvmc-exact"
+Issues = "https://github.com/spirlness/periodic-nvmc-exact/issues"
 
 [project.optional-dependencies]
 dev = [

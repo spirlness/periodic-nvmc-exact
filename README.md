@@ -1,8 +1,7 @@
 # `periodic-nvmc-exact` (v0.2.0)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
-> **Anonymous Review Release:** This repository provides the self-contained source code, unit tests, minimal CPU reproducibility script, and GPU benchmark suite for **Periodic NN-VMC** (`periodic-nvmc-exact` v0.2.0), prepared for double-blind peer review.
+[![CI](https://github.com/spirlness/periodic-nvmc-exact/actions/workflows/ci.yml/badge.svg)](https://github.com/spirlness/periodic-nvmc-exact/actions/workflows/ci.yml)
 
 Smooth, exact, and low-memory **Periodic Neural Network Variational Monte Carlo (Periodic NN-VMC)** in JAX for arbitrary non-orthogonal $3\times 3$ Bravais lattices and heteronuclear all-electron solids.
 
@@ -88,7 +87,7 @@ python3 benchmarks/run_production_gpu_benchmark.py verify --coord-block 0 --out-
 periodic-nvmc-exact/
 ├── .github/workflows/ci.yml       # Automated fast CI gate + manual full regression workflow
 ├── .gitignore
-├── CITATION.cff                   # Software citation metadata (anonymous review edition)
+├── CITATION.cff                   # Software citation metadata
 ├── LICENSE                        # MIT License
 ├── README.md
 ├── pyproject.toml                 # Package metadata (v0.2.0)
@@ -107,6 +106,12 @@ periodic-nvmc-exact/
 └── tests/
     └── test_core.py               # 26 unit & regression tests (fast + slow markers)
 ```
+
+---
+
+## Citation
+
+If you use `periodic-nvmc-exact` in academic work, please cite it using the metadata in [`CITATION.cff`](CITATION.cff) or the repository URL: `https://github.com/spirlness/periodic-nvmc-exact`.
 
 ---
 
