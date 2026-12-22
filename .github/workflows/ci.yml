@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_full_suite:
+        description: "Run all 26 unit and regression tests (including slow tests)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  fast-gate:
+    name: Fast Gate (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify package import and benchmark CLI dry-run
+        run: |
+          python -c "import periodic_nvmc; print('periodic_nvmc', periodic_nvmc.__version__)"
+          python benchmarks/run_production_gpu_benchmark.py --help > /dev/null
+          python benchmarks/run_a100_p0_p1_suite.py --dry-run
+
+      - name: Run fast invariant & API tests
+        run: |
+          pytest -v -m "not slow" tests/test_core.py
+
+  full-regression:
+    name: Full Regression Suite (26 tests)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_full_suite == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run full 26-test suite
+        run: |
+          pytest -v tests/test_core.py

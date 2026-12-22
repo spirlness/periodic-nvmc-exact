@@ -1,0 +1,30 @@
+# Minimal one-click reproducibility configuration (CPU or GPU)
+system:
+  kind: rocksalt_lih
+  cell_type: primitive
+  supercell: [2, 1, 1]
+  a_bohr: 7.674
+  twist: [0.25, 0.125, -0.125]
+  n_walkers: 16
+
+architecture:
+  d1: 32
+  d2: 8
+  n_det: 2
+  n_layers: 2
+
+optimization:
+  optimizer: streaming_spring
+  n_steps: 10
+  micro_batch: 4
+  coord_block_size: 8
+  mcmc_steps: 4
+  lr: 0.02
+  precision_mode: mixed_fp32
+  seed: 101
+
+evaluation:
+  fp_chain_steps: 16
+  mcmc_step_size: 0.20
+
+output_json: repro_minimal_summary.json

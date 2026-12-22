@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "periodic-nvmc-exact"
+version = "0.2.0"
+description = "Smooth, exact, and low-memory Periodic Neural Network Variational Monte Carlo (Periodic NN-VMC) in JAX with dual-pass Forward Laplacians, float64 Kato cusps, coupled sampler-optimizer remediation, and single-buffer exact SR."
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Anonymous Authors"},
+]
+keywords = [
+    "quantum-monte-carlo",
+    "variational-monte-carlo",
+    "neural-wavefunctions",
+    "periodic-solids",
+    "forward-laplacian",
+    "stochastic-reconfiguration",
+    "jax",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+dependencies = [
+    "jax>=0.4.25",
+    "jaxlib>=0.4.25",
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pandas>=2.0",
+    "matplotlib>=3.8",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["periodic_nvmc*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+markers = [
+    "slow: slower multi-step VMC, multi-optimizer, or sharded regression tests",
+]

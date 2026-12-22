@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software in your research, please cite it using the metadata
+  below. (Anonymous double-blind review release; full author list and paper DOI
+  will be added upon publication.)
+title: >-
+  periodic-nvmc-exact: Smooth, Exact, and Low-Memory Periodic Neural Network
+  Variational Monte Carlo in JAX
+version: 0.2.0
+date-released: "2026-12-22"
+license: MIT
+type: software
+authors:
+  - name: Anonymous Authors
+keywords:
+  - quantum Monte Carlo
+  - variational Monte Carlo
+  - neural wavefunctions
+  - periodic solids
+  - forward Laplacian
+  - stochastic reconfiguration
+  - JAX
