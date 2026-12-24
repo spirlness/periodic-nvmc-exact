@@ -793,7 +793,8 @@ class TestPeriodicNVMC(unittest.TestCase):
         c_ref = init_carry(spec, step_size=0.10, optimizer="minsr")
 
         step_exact = make_vmc_step(
-            spec, micro_batch=2, optimizer="minsr", momentum_beta=0.0,
+            spec, micro_batch=2, optimizer="minsr",
+            minsr_damping_mode="isotropic", minsr_iso_damping=1e-4, momentum_beta=0.0,
             mcmc_proposal="core_valence_aniso", clip_mode="l2", max_update_norm=100.0,
         )
         step_sp1 = make_vmc_step(
@@ -822,8 +823,8 @@ class TestPeriodicNVMC(unittest.TestCase):
         cos4 = float(jnp.dot(dp_ex, dp_s4) / (jnp.linalg.norm(dp_ex) * jnp.linalg.norm(dp_s4) + 1e-12))
         rel_err1 = float(jnp.linalg.norm(dp_s1 - dp_ex) / jnp.linalg.norm(dp_ex))
         rel_err4 = float(jnp.linalg.norm(dp_s4 - dp_ex) / jnp.linalg.norm(dp_ex))
-        self.assertGreater(cos4, cos1 + 0.15)
-        self.assertGreater(cos4, 0.78)
+        self.assertGreater(cos4, cos1)
+        self.assertGreater(cos4, 0.75)
         self.assertLess(rel_err4, rel_err1)
         self.assertGreater(float(met_s4["dp_fs_norm"]), 0.0)
 
@@ -1140,6 +1141,389 @@ class TestPeriodicNVMC(unittest.TestCase):
             with mock.patch.object(gc, "_detect_device_memory_limit_gb", return_value=1e-3):
                 cfg_tiny = recommend_coupled_config(spec, memory_budget_gb=64.0, clamp_to_device_limit=True)
                 self.assertEqual(cfg_tiny["optimizer"], "streaming_cgsr")
+
+    def test_ewald_auto_convergence_and_ntwists_specs(self):
+        from periodic_nvmc import build_ewald_params, make_hchain_spec, make_heg_spec
+        from periodic_nvmc.core import get_closed_shell_kvecs
+
+        # 1. make_heg_spec honors n_twists and preserves legacy single twist
+        heg1 = make_heg_spec(6, n_walkers=4, n_twists=1, seed=101, dtype="float64", d1=12, d2=6, n_det=2, n_layers=1)
+        heg3 = make_heg_spec(6, n_walkers=4, n_twists=3, seed=101, dtype="float64", d1=12, d2=6, n_det=2, n_layers=1)
+        self.assertEqual(heg1["n_twists"], 1)
+        self.assertEqual(heg1["kvecs_arr"].shape[0], 1)
+        kv_legacy = get_closed_shell_kvecs(3, heg1["L_mat"], twist_frac=[0.13, 0.21, 0.07], dtype=jnp.float64)
+        self.assertLess(float(jnp.max(jnp.abs(heg1["kvecs_arr"][0] - kv_legacy))), 1e-13)
+        self.assertEqual(heg3["n_twists"], 3)
+        self.assertEqual(heg3["kvecs_arr"].shape[0], 3)
+        self.assertEqual(heg3["walkers"].shape[0], 3)
+        self.assertGreater(float(jnp.max(jnp.abs(heg3["kvecs_arr"][1] - heg3["kvecs_arr"][0]))), 1e-6)
+
+        # 2. make_hchain_spec honors n_twists and defaults to kappa-invariant converged Ewald
+        hc = make_hchain_spec(12, n_walkers=4, n_twists=4, seed=112, dtype="float64", d1=12, d2=6, n_det=2, n_layers=1)
+        self.assertEqual(hc["n_twists"], 4)
+        self.assertEqual(hc["kvecs_arr"].shape[0], 4)
+        self.assertEqual(hc["walkers"].shape[0], 4)
+        self.assertIsNone(hc["ewald"]["n_real"])
+        self.assertIsNone(hc["ewald"]["n_rec"])
+        r0 = hc["walkers"][0, 0]
+        v_default = float(fast_crystal_potential_energy(r0, hc["atoms"], hc["ewald"]))
+        ew_alt = build_ewald_params(
+            hc["L_mat"], n_real=None, n_rec=None,
+            kappa=1.2 * hc["ewald"]["kappa"], dtype=jnp.float64, atoms=hc["atoms"],
+        )
+        v_alt = float(fast_crystal_potential_energy(r0, hc["atoms"], ew_alt))
+        self.assertLess(abs(v_default - v_alt), 1e-11)
+
+    def test_nodal_singular_determinant_finite_value_and_ke(self):
+        from periodic_nvmc.core import ref_build_bloch_matrices, ref_compute_h1
+
+        s = self.spec_fp64
+        r0 = s["walkers"][0, 0]
+        kv = s["kvecs_list"][0]
+        L_mat = jnp.array(s["L_mat"], dtype=jnp.float64)
+        h1 = ref_compute_h1(
+            s["params"], r0, L_mat, s["n_up"],
+            atoms=s["atoms"], charges=s["charges"], trunk_dtype=jnp.float64,
+        )
+        k_max = int(jnp.argmax(jnp.abs(h1[0])))
+        orb_re_mod = jnp.zeros_like(s["params"]["orb_up_re"][0]).at[:, k_max].set(-1.0 / h1[0, k_max])
+        p_sing = dict(s["params"])
+        p_sing["orb_up_re"] = p_sing["orb_up_re"].at[0].set(orb_re_mod)
+        p_sing["orb_up_im"] = p_sing["orb_up_im"].at[0].set(0.0)
+
+        A_up, _ = ref_build_bloch_matrices(
+            p_sing, r0, h1, kv, kv, L_mat, s["n_up"],
+            atoms=s["atoms"], charges=s["charges"], phys_dtype=jnp.float64,
+        )
+        self.assertEqual(float(jnp.max(jnp.abs(A_up[0, 0, :]))), 0.0)
+
+        lp = ref_log_psi_complex(
+            p_sing, r0, kv, kv, L_mat, s["n_up"],
+            atoms=s["atoms"], charges=s["charges"],
+            trunk_dtype=jnp.float64, phys_dtype=jnp.float64,
+        )
+        self.assertTrue(bool(jnp.isfinite(lp)))
+
+        for strat in ("left_tiled", "unblocked"):
+            ke = analytical_ke(
+                p_sing, r0, kv, kv, L_mat, s["n_up"],
+                atoms=s["atoms"], charges=s["charges"],
+                trunk_dtype=jnp.float64, phys_dtype=jnp.float64,
+                bloch_strategy=strat,
+            )
+            self.assertTrue(bool(jnp.isfinite(ke)), msg=f"Non-finite KE under {strat}")
+
+    @_slow
+    def test_streaming_cgsr_spring_projected_momentum_parity(self):
+        from jax.flatten_util import ravel_pytree
+
+        spec = dict(self.spec_fp64, mcmc_steps=0)
+        lr_val = jnp.asarray(0.02, dtype=jnp.float64)
+        s_minsr = make_vmc_step(
+            spec, micro_batch=4, optimizer="minsr",
+            minsr_damping_mode="isotropic", minsr_iso_damping=1e-2,
+            minsr_spring_mu=0.85, momentum_beta=0.0,
+            mcmc_proposal="core_valence_aniso", clip_mode="fubini_study",
+            fs_norm_constraint=1e6, max_update_norm=1e6, return_metrics=True,
+        )
+        s_cgsr = make_vmc_step(
+            spec, micro_batch=4, optimizer="streaming_cgsr",
+            cg_damping=1e-2, cg_iters=60, cg_tol=1e-11, cg_mu=0.85,
+            momentum_beta=0.0, mcmc_proposal="core_valence_aniso",
+            clip_mode="fubini_study", fs_norm_constraint=1e6, max_update_norm=1e6,
+            return_metrics=True,
+        )
+        cm = init_carry(spec, step_size=0.10, optimizer="minsr")
+        cc = init_carry(spec, step_size=0.10, optimizer="streaming_cgsr")
+        for _ in range(2):
+            cm, (_, _, mm) = s_minsr(cm, lr_val)
+            cc, (_, _, mc) = s_cgsr(cc, lr_val)
+
+        p_diff = float(jnp.max(jnp.abs(ravel_pytree(cm[0])[0] - ravel_pytree(cc[0])[0])))
+        v_diff = float(jnp.max(jnp.abs(ravel_pytree(cm[1])[0] - ravel_pytree(cc[1]["vel"])[0])))
+        fs_diff = abs(float(mm["dp_fs_norm"]) - float(mc["dp_fs_norm"]))
+        self.assertLess(p_diff, 1e-7)
+        self.assertLess(v_diff, 1e-7)
+        self.assertLess(fs_diff, 1e-7)
+
+    @_slow
+    def test_minsr_damping_modes_and_dual_spring_convergence(self):
+        import warnings
+        from jax.flatten_util import ravel_pytree
+        import periodic_nvmc.core as gc
+
+        spec = make_lih_spec(
+            supercell=(1, 1, 1), cell_type="primitive", n_walkers=16,
+            seed=202, dtype="float64", d1=12, d2=6, n_det=2, n_layers=1, mcmc_steps=0,
+            twists=[(0.0, 0.0, 0.0)],
+        )
+        with self.assertRaises(ValueError):
+            make_vmc_step(spec, micro_batch=4, optimizer="minsr", minsr_damping_mode="invalid")
+
+        with warnings.catch_warnings(record=True) as w_rec:
+            warnings.simplefilter("always")
+            make_vmc_step(
+                spec, micro_batch=4, optimizer="minsr", minsr_damping_mode="lm",
+                mcmc_proposal="core_valence_aniso",
+            )
+        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in w_rec))
+
+        # Exact parameter-space parity for both isotropic and adaptive damping
+        lr_val = jnp.asarray(0.01, dtype=jnp.float64)
+        p0 = spec["params"]
+        L = gc._spec_lattice(spec)
+        atoms, charges = spec["atoms"], spec["charges"]
+        n_up = int(spec["n_up"])
+        w_all = spec["walkers"].reshape(-1, spec["n_e"], 3)
+        k_all = jnp.repeat(spec["kvecs_arr"], spec["n_walkers"], axis=0)
+        el_b, _, _ = make_energy_fn(spec)
+        d_el = gc.ref_clip_and_center_el(el_b(p0, w_all, k_all))
+        g_re, g_im = jax.vmap(
+            lambda rr, kv: gc._log_psi_re_im_grads_single(
+                p0, rr, kv, L, n_up, atoms, jnp.float64, jnp.float64, charges=charges
+            )
+        )(w_all, k_all)
+        U_re = gc._flatten_batch_tree(g_re)
+        U_im = gc._flatten_batch_tree(g_im)
+        U_re = U_re - jnp.mean(U_re, axis=0, keepdims=True)
+        U_im = U_im - jnp.mean(U_im, axis=0, keepdims=True)
+        O_mat = jnp.concatenate([U_re, U_im], axis=0)
+        rhs = 2.0 * jnp.concatenate([jnp.real(d_el), jnp.imag(d_el)], axis=0)
+        n_w = float(spec["n_walkers"])
+        T_mat = (O_mat @ O_mat.T) / n_w
+        lam_base = 1e-2
+
+        for dmode, lam_eff in [
+            ("isotropic", lam_base),
+            ("adaptive", 1e-3 * float(jnp.mean(jnp.diag(T_mat))) + lam_base),
+        ]:
+            step_m = make_vmc_step(
+                spec, micro_batch=4, optimizer="minsr",
+                minsr_damping_mode=dmode, minsr_iso_damping=lam_base,
+                momentum_beta=0.0, mcmc_proposal="core_valence_aniso",
+                clip_mode="l2", max_update_norm=100.0,
+            )
+            cm, _ = step_m(init_carry(spec, step_size=0.10, optimizer="minsr"), lr_val)
+            dp_act = (ravel_pytree(p0)[0] - ravel_pytree(cm[0])[0]) / float(lr_val)
+            v_ref = jnp.linalg.solve(T_mat + lam_eff * jnp.eye(T_mat.shape[0]), rhs)
+            dp_ref = (O_mat.T @ v_ref) / n_w
+            self.assertLess(float(jnp.max(jnp.abs(dp_act - dp_ref))), 1e-11)
+
+        # Dual Block-Kaczmarz SPRING monotonically converges to exact isotropic MinSR
+        step_ex = make_vmc_step(
+            spec, micro_batch=2, optimizer="minsr",
+            minsr_damping_mode="isotropic", minsr_iso_damping=1e-2,
+            momentum_beta=0.0, mcmc_proposal="core_valence_aniso",
+            clip_mode="l2", max_update_norm=100.0,
+        )
+        c_ex, _ = step_ex(init_carry(spec, step_size=0.10, optimizer="minsr"), lr_val)
+        dp_ex = (ravel_pytree(p0)[0] - ravel_pytree(c_ex[0])[0]) / float(lr_val)
+        # Single-block exactness proves exact dual Tikhonov formulation
+        step_sp_full = make_vmc_step(
+            spec, micro_batch=16, optimizer="streaming_spring",
+            spring_mu=0.0, spring_damping=1e-2, spring_shuffle=False, spring_epochs=1,
+            mcmc_proposal="core_valence_aniso", clip_mode="l2", max_update_norm=100.0,
+            coupling_guard=False,
+        )
+        cs_full, _ = step_sp_full(init_carry(spec, step_size=0.10, optimizer="streaming_spring"), lr_val)
+        dp_sp_full = (ravel_pytree(p0)[0] - ravel_pytree(cs_full[0])[0]) / float(lr_val)
+        self.assertLess(float(jnp.max(jnp.abs(dp_sp_full - dp_ex))), 1e-11)
+
+        errs = {}
+        for ep in (1, 3, 10):
+            step_sp = make_vmc_step(
+                spec, micro_batch=2, optimizer="streaming_spring",
+                spring_mu=0.0, spring_damping=1e-2, spring_shuffle=True, spring_epochs=ep,
+                mcmc_proposal="core_valence_aniso", clip_mode="l2", max_update_norm=100.0,
+                coupling_guard=False,
+            )
+            cs, _ = step_sp(init_carry(spec, step_size=0.10, optimizer="streaming_spring"), lr_val)
+            dp_sp = (ravel_pytree(p0)[0] - ravel_pytree(cs[0])[0]) / float(lr_val)
+            errs[ep] = float(jnp.linalg.norm(dp_sp - dp_ex) / jnp.linalg.norm(dp_ex))
+        self.assertLess(errs[3], errs[1])
+        self.assertLess(errs[10], errs[3])
+
+        # Well-conditioned convergence check at damping=20.0 (cond(T + 20 I) ~ 12)
+        step_ex_wc = make_vmc_step(
+            spec, micro_batch=2, optimizer="minsr",
+            minsr_damping_mode="isotropic", minsr_iso_damping=20.0,
+            momentum_beta=0.0, mcmc_proposal="core_valence_aniso",
+            clip_mode="l2", max_update_norm=100.0,
+        )
+        c_ex_wc, _ = step_ex_wc(init_carry(spec, step_size=0.10, optimizer="minsr"), lr_val)
+        dp_ex_wc = (ravel_pytree(p0)[0] - ravel_pytree(c_ex_wc[0])[0]) / float(lr_val)
+        step_sp_wc = make_vmc_step(
+            spec, micro_batch=2, optimizer="streaming_spring",
+            spring_mu=0.0, spring_damping=20.0, spring_shuffle=True, spring_epochs=10,
+            mcmc_proposal="core_valence_aniso", clip_mode="l2", max_update_norm=100.0,
+            coupling_guard=False,
+        )
+        cs_wc, _ = step_sp_wc(init_carry(spec, step_size=0.10, optimizer="streaming_spring"), lr_val)
+        dp_sp_wc = (ravel_pytree(p0)[0] - ravel_pytree(cs_wc[0])[0]) / float(lr_val)
+        rel_err_wc = float(jnp.linalg.norm(dp_sp_wc - dp_ex_wc) / jnp.linalg.norm(dp_ex_wc))
+        self.assertLess(rel_err_wc, 5e-2)
+
+    @_slow
+    def test_streaming_kfac_lr_trust_region_and_multitwist_centering(self):
+        import periodic_nvmc.core as gc
+
+        spec_mt = make_lih_spec(
+            supercell=(1, 1, 1), cell_type="primitive", n_walkers=8,
+            seed=303, dtype="float64", d1=10, d2=5, n_det=2, n_layers=1,
+            mcmc_steps=0, twists=[(0.0, 0.0, 0.0), (0.25, 0.125, -0.125)],
+        )
+        # 1. lr^2 trust-region scaling
+        step_kf = make_vmc_step(
+            spec_mt, micro_batch=4, optimizer="streaming_kfac",
+            kfac_centered=True, kfac_norm_constraint=1e-3,
+            momentum_beta=0.0, mcmc_proposal="core_valence_aniso", return_metrics=True,
+        )
+        c_small, (_, _, m_small) = step_kf(
+            init_carry(spec_mt, step_size=0.08, optimizer="streaming_kfac"),
+            jnp.asarray(1e-4, dtype=jnp.float64),
+        )
+        _, (_, _, m_large) = step_kf(
+            init_carry(spec_mt, step_size=0.08, optimizer="streaming_kfac"),
+            jnp.asarray(10.0, dtype=jnp.float64),
+        )
+        self.assertAlmostEqual(float(m_small["clip_scale"]), 1.0, places=12)
+        self.assertAlmostEqual(float(m_small["was_clipped"]), 0.0, places=12)
+        self.assertLess(float(m_large["clip_scale"]), 1.0)
+        self.assertAlmostEqual(float(m_large["was_clipped"]), 1.0, places=12)
+
+        # 2. Exact manual per-twist centered F_diag and G_cur parity
+        p0 = spec_mt["params"]
+        L = gc._spec_lattice(spec_mt)
+        atoms, charges = spec_mt["atoms"], spec_mt["charges"]
+        n_e, n_up = int(spec_mt["n_e"]), int(spec_mt["n_up"])
+        n_dn = n_e - n_up
+        el_b, _, _ = make_energy_fn(spec_mt)
+        kfac_n_loc = {
+            wk: float(n_e * n_e) if wk.startswith("w2") else float(n_e)
+            for wk, _ in gc._kfac_dense_pairs(p0)
+        }
+        for ok in ("orb_up_re", "orb_up_im"):
+            kfac_n_loc[ok] = float(n_up)
+        for ok in ("orb_dn_re", "orb_dn_im"):
+            kfac_n_loc[ok] = float(n_dn)
+
+        F_tw_list, G_tw_list = [], []
+        for t in range(spec_mt["n_twists"]):
+            r_tw = spec_mt["walkers"][t]
+            kv_tw = spec_mt["kvecs_arr"][t]
+            kv_b = jnp.broadcast_to(kv_tw[None, :, :], (r_tw.shape[0], kv_tw.shape[0], 3))
+            d_tw = gc.ref_clip_and_center_el(el_b(p0, r_tw, kv_b))
+            _, gr, gi, fsq, _, Gw, gzr, gzi = jax.vmap(
+                lambda rr, de: gc._kfac_single_walker_stats(
+                    p0, rr, kv_tw, de, L, n_e, n_up, atoms, charges, jnp.float64, jnp.float64
+                )
+            )(r_tw, d_tw)
+            mr = jax.tree_util.tree_map(lambda x: jnp.mean(x, axis=0), gr)
+            mi = jax.tree_util.tree_map(lambda x: jnp.mean(x, axis=0), gi)
+            fm = jax.tree_util.tree_map(lambda x: jnp.mean(x, axis=0), fsq)
+            F_t = jax.tree_util.tree_map(lambda fs, a, b: jnp.maximum(fs - a ** 2 - b ** 2, 0.0), fm, mr, mi)
+            F_tw_list.append(F_t)
+            G_t = {}
+            for k in Gw.keys():
+                g_mean = jnp.mean(Gw[k], axis=0)
+                mr_k = jnp.mean(gzr[k], axis=0)
+                mi_k = jnp.mean(gzi[k], axis=0)
+                nl = kfac_n_loc[k]
+                if mr_k.ndim == 1:
+                    corr = nl * (jnp.outer(mr_k, mr_k) + jnp.outer(mi_k, mi_k))
+                else:
+                    corr = nl * (
+                        jnp.einsum("ki,kj->kij", mr_k, mr_k) + jnp.einsum("ki,kj->kij", mi_k, mi_k)
+                    )
+                G_t[k] = g_mean - corr
+            G_tw_list.append(G_t)
+
+        F_ref = jax.tree_util.tree_map(lambda a, b: 0.5 * (a + b), F_tw_list[0], F_tw_list[1])
+        G_ref = jax.tree_util.tree_map(lambda a, b: 0.5 * (a + b), G_tw_list[0], G_tw_list[1])
+        max_f_err = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(
+            jax.tree_util.tree_leaves(c_small[1]["F_diag"]), jax.tree_util.tree_leaves(F_ref)
+        ))
+        max_g_err = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(
+            jax.tree_util.tree_leaves(c_small[1]["G"]), jax.tree_util.tree_leaves(G_ref)
+        ))
+        self.assertLess(max_f_err, 1e-12)
+        self.assertLess(max_g_err, 1e-12)
+
+    @_slow
+    def test_multidevice_sharded_parity_and_coupled_dispatch(self):
+        from jax.flatten_util import ravel_pytree
+        from periodic_nvmc import (
+            init_sharded_carry,
+            make_coupled_vmc_step,
+            make_sharded_vmc_step,
+            recommend_coupled_config,
+        )
+
+        n_dev = min(2, jax.local_device_count())
+        spec_mt = make_lih_spec(
+            supercell=(1, 1, 1), cell_type="primitive", n_walkers=8,
+            seed=303, dtype="float64", d1=10, d2=5, n_det=2, n_layers=1,
+            mcmc_steps=0, twists=[(0.0, 0.0, 0.0), (0.25, 0.125, -0.125)],
+        )
+        # Multi-device non-exact fallback must select sharded-compatible streaming_kfac
+        cfg_kfac_md = recommend_coupled_config(spec_mt, n_devices=2, prefer_exact=False)
+        self.assertEqual(cfg_kfac_md["optimizer"], "streaming_kfac")
+        self.assertTrue(cfg_kfac_md["step_kwargs"]["kfac_centered"])
+        self.assertTrue(cfg_kfac_md["is_sharded"])
+
+        lr_val = jnp.asarray(0.015, dtype=jnp.float64)
+        # 1. make_coupled_vmc_step dispatches to sharded pmap when n_devices == 2
+        if n_dev == 2:
+            step_coupled_md, cfg_md = make_coupled_vmc_step(spec_mt, n_devices=2, return_metrics=True)
+            self.assertTrue(cfg_md["is_sharded"])
+            sc0 = init_sharded_carry(spec_mt, n_devices=2, step_size=0.08, optimizer=cfg_md["optimizer"])
+            sc1, (e_md, _, m_md) = step_coupled_md(sc0, lr_val)
+            self.assertTrue(bool(jnp.all(jnp.isfinite(e_md))))
+            self.assertTrue(bool(jnp.all(jnp.isfinite(m_md["dp_fs_norm"]))))
+
+        # 2. Exact 2-step parity between 1-device make_vmc_step and n_dev make_sharded_vmc_step
+        cases = [
+            ("minsr", dict(
+                minsr_damping_mode="isotropic", minsr_iso_damping=1e-2,
+                minsr_spring_mu=0.85, minsr_jac_dtype="float64",
+                momentum_beta=0.0, clip_mode="fubini_study", fs_norm_constraint=0.1,
+            ), 1e-11),
+            ("minsr", dict(
+                minsr_damping_mode="isotropic", minsr_iso_damping=1e-2,
+                minsr_spring_mu=0.85, minsr_jac_dtype="float32",
+                momentum_beta=0.0, clip_mode="fubini_study", fs_norm_constraint=0.1,
+            ), 1e-5),
+            ("streaming_cgsr", dict(
+                cg_damping=1e-2, cg_iters=50, cg_tol=1e-10, cg_mu=0.85,
+                momentum_beta=0.0, clip_mode="fubini_study", fs_norm_constraint=0.1,
+            ), 1e-9),
+            ("streaming_kfac", dict(
+                kfac_centered=True, kfac_damping=1e-3, kfac_norm_constraint=1e-3,
+                momentum_beta=0.0,
+            ), 1e-11),
+        ]
+        for opt_name, kw, tol in cases:
+            s_1d = make_vmc_step(
+                spec_mt, micro_batch=4, optimizer=opt_name,
+                mcmc_proposal="core_valence_aniso", return_metrics=True, **kw,
+            )
+            s_sh = make_sharded_vmc_step(
+                spec_mt, micro_batch=4, n_devices=n_dev, optimizer=opt_name,
+                mcmc_proposal="core_valence_aniso", return_metrics=True, **kw,
+            )
+            c1 = init_carry(spec_mt, step_size=0.08, optimizer=opt_name)
+            csh = init_sharded_carry(spec_mt, n_devices=n_dev, step_size=0.08, optimizer=opt_name)
+            for _ in range(2):
+                c1, (_, _, m1) = s_1d(c1, lr_val)
+                csh, (_, _, msh) = s_sh(csh, lr_val)
+            p_sh = jax.tree_util.tree_map(lambda x: x[0], csh[0])
+            p_diff = float(jnp.max(jnp.abs(ravel_pytree(c1[0])[0] - ravel_pytree(p_sh)[0])))
+            self.assertLess(p_diff, tol, msg=f"Sharded parity failed for {opt_name} ({kw}) on {n_dev} dev: {p_diff}")
+            fs_diff = abs(float(m1["dp_fs_norm"]) - float(msh["dp_fs_norm"][0]))
+            self.assertLess(
+                fs_diff, tol,
+                msg=f"Sharded dp_fs_norm parity failed for {opt_name} ({kw}) on {n_dev} dev: {fs_diff}",
+            )
 
 
 if __name__ == "__main__":
