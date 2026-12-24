@@ -123,6 +123,14 @@ _SHARDED_COUPLED_KEYS = (
     "max_update_norm",
     "fs_norm_constraint",
     "coupling_guard",
+    "cg_damping",
+    "cg_iters",
+    "cg_tol",
+    "cg_mu",
+    "kfac_damping",
+    "kfac_ema_decay",
+    "kfac_norm_constraint",
+    "kfac_centered",
 )
 
 
@@ -155,7 +163,8 @@ def _resolve_coupled_options(args, spec, opt_override=None, n_devices=1):
             for k in ("cg_damping", "cg_iters", "cg_tol", "cg_mu"):
                 step_kw.pop(k, None)
         if eff_opt == "minsr":
-            step_kw.setdefault("minsr_damping_mode", "lm")
+            step_kw.setdefault("minsr_damping_mode", "isotropic")
+            step_kw.setdefault("minsr_iso_damping", 1e-3)
             step_kw.setdefault("minsr_spring_mu", float(cfg["projected_spring_mu"]))
             step_kw.setdefault("minsr_gram_precision", None)
         elif eff_opt == "streaming_spring":
@@ -224,7 +233,7 @@ def _filter_sharded_kwargs(step_kw):
 
 def build_system_spec(system_name, n_walkers, mode="mixed_fp32", arch=None,
                       n_twists=1, seed=301, mcmc_steps=10, a_bohr=7.674,
-                      rs=1.5, n_real=2, n_rec=3):
+                      rs=1.5, n_real=None, n_rec=None):
     """Unified builder for Rock-Salt LiH, 3D HEG, and 1D H-chain systems."""
     arch = dict(ARCH_PRESETS["medium"] if arch is None else arch)
     key = system_name.strip().lower()
@@ -552,7 +561,8 @@ def cmd_verify(args):
     kfac_g_err = max(float(jnp.max(jnp.abs(a - b)))
                      for a, b in zip(jax.tree_util.tree_leaves(g_op), jax.tree_util.tree_leaves(g_kf)))
 
-    s_minsr = gc.make_vmc_step(sp_opt, micro_batch=16, coord_block_size=8, optimizer="minsr", momentum_beta=0.0)
+    s_minsr = gc.make_vmc_step(sp_opt, micro_batch=16, coord_block_size=8, optimizer="minsr",
+                               minsr_damping_mode="isotropic", minsr_iso_damping=1e-4, momentum_beta=0.0)
     s_spr = gc.make_vmc_step(sp_opt, micro_batch=16, coord_block_size=8, optimizer="streaming_spring",
                              spring_damping=1e-4, spring_mu=0.0)
     cm, _ = s_minsr(gc.init_carry(sp_opt, optimizer="minsr"), jnp.asarray(1e-2))
@@ -660,9 +670,10 @@ def cmd_precision(args):
     gre_ref_f = np.asarray(gc._flatten_batch_tree(jax.block_until_ready(gre_ref)), dtype=np.float64)
     gim_ref_f = np.asarray(gc._flatten_batch_tree(jax.block_until_ready(gim_ref)), dtype=np.float64)
 
-    eff_opt_ref, step_kw_ref, _, _, init_ss_ref, _ = _resolve_coupled_options(
+    eff_opt_ref, step_kw_ref, _, rec_lr_ref, init_ss_ref, _ = _resolve_coupled_options(
         args, ref_spec, opt_override=opt_name, n_devices=1
     )
+    eff_lr_ref = float(args.lr) if args.lr is not None else (float(rec_lr_ref) if rec_lr_ref is not None else 1e-2)
     # Reference trajectory always runs in exact float64 Jacobian & highest Gram precision
     ref_step_kw = dict(step_kw_ref)
     if eff_opt_ref == "minsr":
@@ -680,7 +691,7 @@ def cmd_precision(args):
         )
         c_ref = gc.init_carry(ref_spec, step_size=init_ss_ref, optimizer=eff_opt_ref)
         for _ in range(drift_steps):
-            c_ref, (em, vm) = step_ref(c_ref, jnp.asarray(args.lr, dtype=jnp.float64))
+            c_ref, (em, vm) = step_ref(c_ref, jnp.asarray(eff_lr_ref, dtype=jnp.float64))
             traj_ref.append(float(em))
 
     rows = []
@@ -710,9 +721,10 @@ def cmd_precision(args):
         rel_gre = float(np.linalg.norm(gre_f - gre_ref_f) / (np.linalg.norm(gre_ref_f) + 1e-30))
         rel_gim = float(np.linalg.norm(gim_f - gim_ref_f) / (np.linalg.norm(gim_ref_f) + 1e-30))
 
-        eff_opt_m, step_kw_m, _, _, init_ss_m, _ = _resolve_coupled_options(
+        eff_opt_m, step_kw_m, _, rec_lr_m, init_ss_m, _ = _resolve_coupled_options(
             args, spec_m, opt_override=opt_name, n_devices=1
         )
+        eff_lr_m = float(args.lr) if args.lr is not None else (float(rec_lr_m) if rec_lr_m is not None else 1e-2)
         if eff_opt_m == "minsr":
             if label == "float64_highest":
                 step_kw_m["minsr_jac_dtype"] = None
@@ -732,20 +744,29 @@ def cmd_precision(args):
             )
             c_m = gc.init_carry(spec_m, step_size=init_ss_m, optimizer=eff_opt_m)
             # Warmup compile on step 0, time steps 1..drift_steps-1
-            c_m, (em0, _) = step_m(c_m, jnp.asarray(args.lr, dtype=pdt))
+            c_m, (em0, _) = step_m(c_m, jnp.asarray(eff_lr_m, dtype=pdt))
             jax.block_until_ready(em0)
             traj_m.append(float(em0))
             if drift_steps > 1:
                 t0 = time.perf_counter()
                 for _ in range(drift_steps - 1):
-                    c_m, (em, _) = step_m(c_m, jnp.asarray(args.lr, dtype=pdt))
+                    c_m, (em, _) = step_m(c_m, jnp.asarray(eff_lr_m, dtype=pdt))
                     jax.block_until_ready(em)
                     traj_m.append(float(em))
                 ms_per_step = (time.perf_counter() - t0) * 1e3 / (drift_steps - 1)
 
         final_drift_mHa = float(abs(traj_m[-1] - traj_ref[-1]) * 1e3) if drift_steps > 0 else None
         max_drift_mHa = float(np.max(np.abs(np.array(traj_m) - np.array(traj_ref))) * 1e3) if drift_steps > 0 else None
-        gate_pass = (d_el_re_per_e_mHa < 0.05) and (rel_gre < 1e-4)
+        single_step_pass = (
+            np.isfinite(d_el_re_per_e_mHa) and (d_el_re_per_e_mHa < 0.05)
+            and np.isfinite(rel_gre) and (rel_gre < 1e-4)
+            and np.isfinite(rel_gim) and (rel_gim < 1e-4)
+        )
+        max_drift_lim = float(getattr(args, "max_drift_mha", 1.0))
+        drift_pass = (
+            np.isfinite(final_drift_mHa) and np.isfinite(max_drift_mHa) and (max_drift_mHa < max_drift_lim)
+        ) if drift_steps > 0 else True
+        gate_pass = bool(single_step_pass and drift_pass)
 
         rows.append({
             "mode": label,
@@ -753,6 +774,7 @@ def cmd_precision(args):
             "matmul_precision": prec,
             "optimizer": eff_opt_m,
             "coupled_regime": getattr(args, "coupled_regime", "none"),
+            "effective_lr": eff_lr_m,
             "minsr_jac_dtype": step_kw_m.get("minsr_jac_dtype") if eff_opt_m == "minsr" else None,
             "minsr_gram_precision": step_kw_m.get("minsr_gram_precision") if eff_opt_m == "minsr" else None,
             "bloch_strategy": bloch_strategy,
@@ -769,6 +791,8 @@ def cmd_precision(args):
             "drift_steps": drift_steps,
             "final_drift_mHa_per_e": final_drift_mHa,
             "max_drift_mHa_per_e": max_drift_mHa,
+            "single_step_pass": bool(single_step_pass),
+            "drift_pass": bool(drift_pass),
             "ms_per_step": ms_per_step,
             "gate_pass": bool(gate_pass),
         })
@@ -976,33 +1000,23 @@ def cmd_vram_scaling(args):
 # 5. Apples-to-Apples Official `folx` & JAX Nested Autodiff Comparison
 # =============================================================================
 
-def _make_folx_ke_fn(params, kv, L, n_up, atoms, charges, tdt, pdt, sparsity_threshold=0):
-    """Wrap exact `ref_log_psi_complex` into official `folx.forward_laplacian`."""
-    n_e = int(2 * n_up)
+def _make_folx_ke_fn(params, kv, L, n_e, n_up, atoms, charges, tdt, pdt, sparsity_threshold=6):
+    """Wrap exact `ref_log_psi_complex` into a single-pass official `folx.forward_laplacian`."""
+    n_e = int(n_e)
 
-    def log_psi_re_flat(x_flat):
+    def log_psi_re_im_flat(x_flat):
         r = x_flat.reshape(n_e, 3)
         lp = gc.ref_log_psi_complex(
             params, r, kv, kv, L, n_up, atoms=atoms,
             trunk_dtype=tdt, phys_dtype=pdt, charges=charges,
         )
-        return jnp.real(lp)
+        return jnp.real(lp), jnp.imag(lp)
 
-    def log_psi_im_flat(x_flat):
-        r = x_flat.reshape(n_e, 3)
-        lp = gc.ref_log_psi_complex(
-            params, r, kv, kv, L, n_up, atoms=atoms,
-            trunk_dtype=tdt, phys_dtype=pdt, charges=charges,
-        )
-        return jnp.imag(lp)
-
-    fl_re = folx.forward_laplacian(log_psi_re_flat, sparsity_threshold=sparsity_threshold)
-    fl_im = folx.forward_laplacian(log_psi_im_flat, sparsity_threshold=sparsity_threshold)
+    fl_re_im = folx.forward_laplacian(log_psi_re_im_flat, sparsity_threshold=sparsity_threshold)
 
     def ke_folx(r):
         x = r.reshape(-1)
-        res_re = fl_re(x)
-        res_im = fl_im(x)
+        res_re, res_im = fl_re_im(x)
         # folx ForwardLaplacianResult exposes .laplacian and .jacobian (dense_array)
         lap_re = res_re.laplacian
         lap_im = res_im.laplacian
@@ -1015,9 +1029,9 @@ def _make_folx_ke_fn(params, kv, L, n_up, atoms, charges, tdt, pdt, sparsity_thr
     return ke_folx
 
 
-def _make_jax_autodiff_ke_fn(params, kv, L, n_up, atoms, charges, tdt, pdt):
+def _make_jax_autodiff_ke_fn(params, kv, L, n_e, n_up, atoms, charges, tdt, pdt):
     """Standard JAX nested autodiff Laplacian baseline via lax.scan over 3*N_e JVP basis vectors."""
-    n_e = int(2 * n_up)
+    n_e = int(n_e)
     dim = 3 * n_e
 
     def log_psi_re_im_flat(x_flat):
@@ -1103,14 +1117,14 @@ def cmd_folx_compare(args):
         ("ours_analytic_fl_mb", lambda: run_microbatched(el_ours, mb), mb),
     ]
     if HAS_FOLX:
-        ke_folx = _make_folx_ke_fn(p, kv, L, n_up, atoms, charges, tdt, pdt,
+        ke_folx = _make_folx_ke_fn(p, kv, L, n_e, n_up, atoms, charges, tdt, pdt,
                                    sparsity_threshold=args.folx_sparsity)
         if not (getattr(args, "skip_folx_unbatched", False) or os.environ.get("A100_SKIP_FOLX_UNBATCHED")):
             methods.append(("official_folx_unbatched", lambda: run_microbatched(lambda rr: ke_folx(rr) + pe_one(rr), n_w), n_w))
         if mb < n_w:
             methods.append(("official_folx_microbatched", lambda: run_microbatched(lambda rr: ke_folx(rr) + pe_one(rr), mb), mb))
     if not args.skip_autodiff:
-        ke_ad = _make_jax_autodiff_ke_fn(p, kv, L, n_up, atoms, charges, tdt, pdt)
+        ke_ad = _make_jax_autodiff_ke_fn(p, kv, L, n_e, n_up, atoms, charges, tdt, pdt)
         methods.append(("jax_nested_autodiff_mb", lambda: run_microbatched(lambda rr: ke_ad(rr) + pe_one(rr), mb), mb))
 
     rows = []
@@ -1129,6 +1143,7 @@ def cmd_folx_compare(args):
             "method": m_name, "system": args.system, "arch": args.arch,
             "mode": args.mode, "precision": args.precision,
             "bloch_strategy": bloch_strategy,
+            "folx_sparsity": int(args.folx_sparsity),
             "n_e": n_e, "n_params": n_params, "n_walkers": n_w,
             "micro_batch": m_bs, "status": "OK",
         }
@@ -1523,6 +1538,7 @@ def _run_single_train(args, a_bohr_val, run_tag):
 
     spec["walkers"] = w_burned
     carry = gc.init_carry(spec, step_size=ss_burned_mean, optimizer=eff_opt)
+    carry = (carry[0], carry[1], carry[2], ss_burned.astype(pdt), carry[4])
 
     if eff_opt == "streaming_kfac":
         step_kw.setdefault("kfac_damping", float(args.damping))
@@ -1611,6 +1627,7 @@ def _run_single_train(args, a_bohr_val, run_tag):
             log_psi_tw, L, n_w, max(int(args.mcmc_steps), 4), dtype=pdt, micro_batch=mb,
             proposal=eff_prop, atoms=atoms, charges=charges,
             aniso_ratio=eff_aniso_ratio, aniso_rc=eff_aniso_rc,
+            adapt_step_size=False,
         )
         el_batch_fn, _, _ = gc.make_energy_fn(
             spec, coord_block_size=cb, scan_dets=bool(args.scan_dets), bloch_strategy=bloch_strategy
@@ -1649,7 +1666,7 @@ def _run_single_train(args, a_bohr_val, run_tag):
         "n_e": n_e,
         "n_params": n_params,
         "n_walkers": n_w,
-        "n_twists": int(args.n_twists),
+        "n_twists": int(spec["n_twists"]),
         "optimizer": eff_opt,
         "coupled_regime": args.coupled_regime,
         "mcmc_proposal": eff_prop,
@@ -1738,7 +1755,7 @@ def cmd_multigpu(args):
     optimizers = [x.strip() for x in args.optimizers.split(",") if x.strip()]
     rows = []
     for opt_name in optimizers:
-        if opt_name not in ("minsr", "streaming_kfac"):
+        if opt_name not in ("minsr", "streaming_kfac", "streaming_cgsr"):
             rows.append({"optimizer": opt_name, "status": "SKIPPED_SINGLE_GPU_ONLY"})
             continue
 
@@ -2014,7 +2031,10 @@ def build_parser():
     p_pre.add_argument("--drift-steps", type=int, default=10)
     p_pre.add_argument("--mcmc-steps", type=int, default=4)
     p_pre.add_argument("--optimizer", default="streaming_kfac", choices=list(gc.OPTIMIZERS))
-    p_pre.add_argument("--lr", type=float, default=1e-2)
+    p_pre.add_argument("--lr", type=float, default=None,
+                       help="Learning rate override (defaults to coupled recommended LR when set, else 1e-2).")
+    p_pre.add_argument("--max-drift-mha", type=float, default=1.0,
+                       help="Maximum allowed multi-step trajectory drift (mHa/e) for precision gate_pass.")
     p_pre.add_argument("--include-gram-tf32", action="store_true", default=False,
                        help="When optimizer=minsr, also evaluate mixed_fp32_highest_gram_tf32 mode.")
 
@@ -2037,7 +2057,7 @@ def build_parser():
     p_folx.add_argument("--n-walkers", type=int, default=256)
     p_folx.add_argument("--micro-batch", type=int, default=16)
     p_folx.add_argument("--n-reps", type=int, default=3)
-    p_folx.add_argument("--folx-sparsity", type=int, default=0)
+    p_folx.add_argument("--folx-sparsity", type=int, default=6)
     p_folx.add_argument("--skip-autodiff", action="store_true")
     p_folx.add_argument("--skip-folx-unbatched", action="store_true", default=False,
                         help="Skip unbatched official_folx (prevents ptxas hang at large N_w).")
@@ -2070,8 +2090,8 @@ def build_parser():
     p_tr.add_argument("--log-every", type=int, default=50)
     p_tr.add_argument("--save-every", type=int, default=500)
     p_tr.add_argument("--a-list", default="", help="Comma-separated LiH a_bohr values for EOS fit.")
-    p_tr.add_argument("--n-real", type=int, default=2)
-    p_tr.add_argument("--n-rec", type=int, default=3)
+    p_tr.add_argument("--n-real", type=int, default=None)
+    p_tr.add_argument("--n-rec", type=int, default=None)
 
     p_mg = sub.add_parser("multigpu", help="Multi-GPU strong scaling & parity check via pmap.")
     add_common_args(p_mg)
@@ -2096,7 +2116,7 @@ def build_parser():
     p_all.add_argument("--mcmc-steps", type=int, default=4)
     p_all.add_argument("--n-steps", type=int, default=3)
     p_all.add_argument("--n-reps", type=int, default=3)
-    p_all.add_argument("--folx-sparsity", type=int, default=0)
+    p_all.add_argument("--folx-sparsity", type=int, default=6)
     p_all.add_argument("--skip-autodiff", action="store_true")
     p_all.add_argument("--skip-folx-unbatched", action="store_true", default=False)
     p_all.add_argument("--skip-aux-kernels", action="store_true")
@@ -2104,7 +2124,8 @@ def build_parser():
     p_all.add_argument("--isolate-subprocesses", action="store_true", default=False)
     p_all.add_argument("--include-gram-tf32", action="store_true", default=False)
     p_all.add_argument("--n-devices", type=int, default=None)
-    p_all.add_argument("--lr", type=float, default=1e-2)
+    p_all.add_argument("--lr", type=float, default=None)
+    p_all.add_argument("--max-drift-mha", type=float, default=1.0)
 
     return ap
 

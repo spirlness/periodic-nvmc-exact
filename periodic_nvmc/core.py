@@ -81,6 +81,7 @@ REAL = F64
 PRECISIONS = ("default", "high", "highest")
 DTYPE_MODES = ("float64", "mixed_fp32", "pure_fp32")
 OPTIMIZERS = ("minsr", "streaming_kfac", "streaming_spring", "streaming_cgsr")
+MINSR_DAMPING_MODES = ("isotropic", "adaptive", "lm")
 BLOCH_STRATEGIES = ("auto", "left_tiled", "unblocked")
 MCMC_PROPOSALS = ("isotropic", "core_valence_aniso", "auto")
 CLIP_MODES = ("l2", "fubini_study")
@@ -351,7 +352,7 @@ def _normalize_charges(atoms, charges, dt):
     return z
 
 
-def build_ewald_params(lattice, n_real=2, n_rec=3, kappa=None, dtype=REAL,
+def build_ewald_params(lattice, n_real=None, n_rec=None, kappa=None, dtype=REAL,
                        atoms=None, charges=None):
     """Build exact 3D Ewald summation parameters for general 3x3 lattice and charges Z_I.
 
@@ -1073,10 +1074,14 @@ def ref_log_psi_complex(params, r, kvecs_up, kvecs_dn, L, n_up, atoms=None,
     )
     su, lu = jnp.linalg.slogdet(A_up)
     sd, ld = jnp.linalg.slogdet(A_dn)
-    ldet = (lu + ld) + jnp.log(su * sd)
+    logabs = lu + ld
+    sign = su * sd
     dw = (params["det_w_re"].astype(pdt) + 1j * params["det_w_im"].astype(pdt)).astype(cdt)
-    mre = jnp.max(jnp.real(ldet))
-    log_slater = mre + jnp.log(jnp.sum(dw * jnp.exp(ldet - mre)))
+    valid_det = jnp.isfinite(logabs)
+    mre = jnp.max(jnp.where(valid_det, logabs, _const(-1e30, pdt)))
+    safe_shift = jnp.where(valid_det, logabs - mre, _const(-1e30, pdt))
+    scaled_det = jnp.where(valid_det, sign * jnp.exp(safe_shift), jnp.zeros((), dtype=cdt))
+    log_slater = mre + jnp.log(jnp.sum(dw * scaled_det))
     jast = ref_smooth_kato_jastrow_ee(
         r, n_up, L, params["alpha_para"], params["alpha_anti"],
         phys_dtype=pdt, dsq_ee_u_pre=dsq_ee_u_p,
@@ -1558,16 +1563,28 @@ def _spin_bloch_derivs_left_tiled(r, h1, grad_h1, lap_h1, orb_re, orb_im, bf_shi
     n_swaps = jnp.sum(piv_all != jnp.arange(n_sigma)[None, :], axis=-1)
     parity = jnp.where((n_swaps & 1) == 1, _const(-1.0, dt), _const(1.0, dt))
     abs_u = jnp.abs(diag_u)
-    logabs_T = jnp.sum(jnp.log(abs_u), axis=-1)
-    sign_T = jnp.prod(diag_u / abs_u, axis=-1) * parity
-    log_det = logabs_T + jnp.log(sign_T)
+    eps_u = _const(1e-30 if jnp.finfo(dt).bits >= 64 else 1e-20, dt)
+    is_zero_u = abs_u <= eps_u
+    is_sing = jnp.any(is_zero_u, axis=-1)
+    safe_abs_u = jnp.where(is_zero_u, _const(1.0, dt), abs_u)
+    logabs_T = jnp.where(is_sing, _const(-jnp.inf, dt), jnp.sum(jnp.log(safe_abs_u), axis=-1))
+    safe_phase_u = jnp.where(is_zero_u, jnp.ones((), dtype=cdt), (diag_u / safe_abs_u).astype(cdt))
+    sign_T = jnp.where(
+        is_sing,
+        jnp.zeros((), dtype=cdt),
+        jnp.prod(safe_phase_u, axis=-1) * parity.astype(cdt),
+    )
     if has_atoms:
-        log_det = log_det + jnp.sum(jnp.log(env_s))
+        log_env_sum = jnp.sum(jnp.log(env_s))
+        logabs_T = jnp.where(is_sing, _const(-jnp.inf, dt), logabs_T + log_env_sum)
 
     eye_s = jnp.eye(n_sigma, dtype=cdt)
+    piv_id = jnp.arange(n_sigma, dtype=piv_all.dtype)
+    lu_safe = jnp.where(is_sing[:, None, None], eye_s[None, :, :], lu_all)
+    piv_safe = jnp.where(is_sing[:, None], piv_id[None, :], piv_all)
     T_inv = jax.vmap(
         lambda lu_k, piv_k: jax.scipy.linalg.lu_solve((lu_k, piv_k), eye_s)
-    )(lu_all, piv_all)
+    )(lu_safe, piv_safe)
 
     C_b = _resolve_coord_block_size(n_coords, coord_block_size=coord_block_size)
     n_blocks = (n_coords + C_b - 1) // C_b
@@ -1692,7 +1709,7 @@ def _spin_bloch_derivs_left_tiled(r, h1, grad_h1, lap_h1, orb_re, orb_im, bf_shi
     else:
         grad_logdet = grad_logdet_T
 
-    return log_det, grad_logdet, lap_logdet
+    return logabs_T, sign_T, grad_logdet, lap_logdet
 
 
 def _spin_bloch_derivs(r, h1, grad_h1, lap_h1, orb_re, orb_im, bf_shift, kvecs,
@@ -1753,16 +1770,28 @@ def _spin_bloch_derivs(r, h1, grad_h1, lap_h1, orb_re, orb_im, bf_shift, kvecs,
     n_swaps = jnp.sum(piv_all != jnp.arange(n_sigma)[None, :], axis=-1)
     parity = jnp.where((n_swaps & 1) == 1, _const(-1.0, dt), _const(1.0, dt))
     abs_u = jnp.abs(diag_u)
-    logabs_T = jnp.sum(jnp.log(abs_u), axis=-1)
-    sign_T = jnp.prod(diag_u / abs_u, axis=-1) * parity
-    log_det = logabs_T + jnp.log(sign_T)
+    eps_u = _const(1e-30 if jnp.finfo(dt).bits >= 64 else 1e-20, dt)
+    is_zero_u = abs_u <= eps_u
+    is_sing = jnp.any(is_zero_u, axis=-1)
+    safe_abs_u = jnp.where(is_zero_u, _const(1.0, dt), abs_u)
+    logabs_T = jnp.where(is_sing, _const(-jnp.inf, dt), jnp.sum(jnp.log(safe_abs_u), axis=-1))
+    safe_phase_u = jnp.where(is_zero_u, jnp.ones((), dtype=cdt), (diag_u / safe_abs_u).astype(cdt))
+    sign_T = jnp.where(
+        is_sing,
+        jnp.zeros((), dtype=cdt),
+        jnp.prod(safe_phase_u, axis=-1) * parity.astype(cdt),
+    )
     if has_atoms:
-        log_det = log_det + jnp.sum(jnp.log(env_s))
+        log_env_sum = jnp.sum(jnp.log(env_s))
+        logabs_T = jnp.where(is_sing, _const(-jnp.inf, dt), logabs_T + log_env_sum)
 
     eye_s = jnp.eye(n_sigma, dtype=cdt)
+    piv_id = jnp.arange(n_sigma, dtype=piv_all.dtype)
+    lu_safe = jnp.where(is_sing[:, None, None], eye_s[None, :, :], lu_all)
+    piv_safe = jnp.where(is_sing[:, None], piv_id[None, :], piv_all)
     T_inv = jax.vmap(
         lambda lu_k, piv_k: jax.scipy.linalg.lu_solve((lu_k, piv_k), eye_s)
-    )(lu_all, piv_all)
+    )(lu_safe, piv_safe)
 
     diag_s = jnp.arange(n_sigma)
     gh_p = grad_h1[idx_s].reshape(n_sigma, n_coords, h1.shape[-1]).astype(dt)
@@ -1818,7 +1847,7 @@ def _spin_bloch_derivs(r, h1, grad_h1, lap_h1, orb_re, orb_im, bf_shift, kvecs,
     else:
         grad_logdet = grad_logdet_T
 
-    return log_det, grad_logdet, lap_logdet
+    return logabs_T, sign_T, grad_logdet, lap_logdet
 
 
 def analytical_ke(params, r, kvecs_up, kvecs_dn, L, n_up, atoms=None,
@@ -1869,25 +1898,28 @@ def analytical_ke(params, r, kvecs_up, kvecs_dn, L, n_up, atoms=None,
     v_env, grad_env, lap_env = _env_derivs(
         r, atoms, L, params["env_scale"], charges=charges, phys_dtype=pdt, en_005=en_005_p
     )
-    ld_u, g_u, l_u = _spin_bloch_derivs(
+    la_u, sg_u, g_u, l_u = _spin_bloch_derivs(
         r, vh1, grad_h1, lap_h1, params["orb_up_re"], params["orb_up_im"],
         params["bf_shift"], kvecs_up, v_env, grad_env, lap_env,
         0, n_up, has_atoms, phys_dtype=pdt, coord_block_size=coord_block_size,
         scan_dets=scan_dets, bloch_strategy=bloch_strategy,
     )
-    ld_d, g_d, l_d = _spin_bloch_derivs(
+    la_d, sg_d, g_d, l_d = _spin_bloch_derivs(
         r, vh1, grad_h1, lap_h1, params["orb_dn_re"], params["orb_dn_im"],
         params["bf_shift"], kvecs_dn, v_env, grad_env, lap_env,
         n_up, n_dn, has_atoms, phys_dtype=pdt, coord_block_size=coord_block_size,
         scan_dets=scan_dets, bloch_strategy=bloch_strategy,
     )
 
-    log_det = ld_u + ld_d
+    logabs = la_u + la_d
+    sign = sg_u * sg_d
     g_logdet = g_u + g_d
     lap_logdet = l_u + l_d
     det_w = (params["det_w_re"].astype(pdt) + 1j * params["det_w_im"].astype(pdt)).astype(cdt)
-    max_re = jnp.max(jnp.real(log_det))
-    w_exp = det_w * jnp.exp(log_det - max_re)
+    valid_det = jnp.isfinite(logabs)
+    max_re = jnp.max(jnp.where(valid_det, logabs, _const(-1e30, pdt)))
+    safe_shift = jnp.where(valid_det, logabs - max_re, _const(-1e30, pdt))
+    w_exp = jnp.where(valid_det, det_w * sign * jnp.exp(safe_shift), jnp.zeros((), dtype=cdt))
     p_k = w_exp / jnp.sum(w_exp)
 
     grad_slater = jnp.einsum("k,kd->d", p_k, g_logdet)
@@ -2075,7 +2107,7 @@ def _kfac_single_walker_stats(pp, rr, kv, de, L, n_e, n_up, atoms, charges,
 
 def _kfac_solve_update(params, grad_mean, A_cur, G_cur, F_diag_cur, kfac_state,
                        damping=1e-3, cov_ema_decay=0.95, norm_constraint=1e-3,
-                       phys_dtype=F64):
+                       lr=1.0, phys_dtype=F64):
     """Apply EMA smoothing, factored Tikhonov damping, Cholesky KFAC solve, and KL trust region."""
     step = kfac_state["step"]
     # On step 0, initialize EMA directly from the first empirical estimate (no bias toward I)
@@ -2141,15 +2173,17 @@ def _kfac_solve_update(params, grad_mean, A_cur, G_cur, F_diag_cur, kfac_state,
         if k not in handled:
             dp[k] = grad_mean[k].astype(phys_dtype) / (jnp.maximum(F_new[k], _const(0.0, phys_dtype)) + lam)
 
-    # KL trust-region norm constraint (Martens & Grosse / FermiNet / DeepSolid)
+    # KL trust-region norm constraint (Martens & Grosse / FermiNet / DeepSolid):
+    # lr^2 * g^T dp <= norm_constraint
     sq_norm = sum(
         jnp.sum(grad_mean[k].astype(phys_dtype) * dp[k])
         for k in params.keys()
     )
     sq_norm = jnp.maximum(sq_norm, _const(0.0, phys_dtype))
+    lr_sq = jnp.asarray(lr, dtype=phys_dtype) ** 2
     tr_scale = jnp.minimum(
         _const(1.0, phys_dtype),
-        jnp.sqrt(_const(norm_constraint, phys_dtype) / (sq_norm + eps)),
+        jnp.sqrt(_const(norm_constraint, phys_dtype) / (lr_sq * sq_norm + eps)),
     )
     dp = jax.tree_util.tree_map(lambda d: (d * tr_scale).astype(phys_dtype), dp)
     new_state = {
@@ -2159,7 +2193,7 @@ def _kfac_solve_update(params, grad_mean, A_cur, G_cur, F_diag_cur, kfac_state,
         "F_diag": F_new,
         "step": step + jnp.int32(1),
     }
-    return dp, new_state
+    return dp, new_state, tr_scale, sq_norm
 
 
 def init_walkers(key, n_twists, n_walkers, n_e, L, atoms, charges=None, dtype=REAL):
@@ -2393,7 +2427,7 @@ def make_mcmc_fn(log_psi_single_twist, L, n_walkers, mcmc_steps, dtype=REAL, mic
 
 def make_heg_spec(n_e, n_walkers, n_twists=1, seed=101, dtype="float64",
                   d1=24, d2=12, n_det=4, mcmc_steps=6, twists=None, r_s=2.0,
-                  n_real=2, n_rec=3, n_layers=2, spin_split=False):
+                  n_real=None, n_rec=None, n_layers=2, spin_split=False):
     if n_e % 2 != 0:
         raise ValueError("n_e must be even for a closed-shell HEG")
     mode_name, trunk_dt, phys_dt = resolve_dtypes(dtype)
@@ -2401,7 +2435,15 @@ def make_heg_spec(n_e, n_walkers, n_twists=1, seed=101, dtype="float64",
     L_val = ((4.0 * math.pi * n_e / 3.0) ** (1.0 / 3.0)) * r_s
     L_d = np.array([L_val, L_val, L_val], dtype=np.float64)
     if twists is None:
-        twists = np.array([[0.13, 0.21, 0.07]], dtype=np.float64)
+        n_tw = int(n_twists)
+        if n_tw < 1:
+            raise ValueError(f"n_twists must be >= 1, got {n_twists!r}")
+        if n_tw == 1:
+            twists = np.array([[0.13, 0.21, 0.07]], dtype=np.float64)
+        else:
+            rng_tw = np.random.default_rng(int(seed) + 777)
+            twists = rng_tw.uniform(-0.5, 0.5, size=(n_tw, 3))
+            twists[0] = [0.13, 0.21, 0.07]
     twists = np.asarray(twists, dtype=np.float64)
     ew = build_ewald_params(L_d, n_real=n_real, n_rec=n_rec, dtype=phys_dt, atoms=None)
     kvecs_list = [get_closed_shell_kvecs(n_up, L_d, twist_frac=tw, dtype=phys_dt) for tw in twists]
@@ -2430,7 +2472,7 @@ def make_heg_spec(n_e, n_walkers, n_twists=1, seed=101, dtype="float64",
 
 def make_hchain_spec(n_e, n_walkers, n_twists=1, seed=112, dtype="float64",
                      d1=24, d2=12, n_det=4, mcmc_steps=6, twists=None, spacing=1.8,
-                     L_perp=12.0, n_real=2, n_rec=3, n_layers=2, spin_split=False):
+                     L_perp=12.0, n_real=None, n_rec=None, n_layers=2, spin_split=False):
     if n_e % 2 != 0:
         raise ValueError("n_e must be even for closed-shell H-chain")
     mode_name, trunk_dt, phys_dt = resolve_dtypes(dtype)
@@ -2438,7 +2480,14 @@ def make_hchain_spec(n_e, n_walkers, n_twists=1, seed=112, dtype="float64",
     L_d = np.array([n_e * spacing, L_perp, L_perp], dtype=np.float64)
     atoms = jnp.array([[i * spacing, 0.0, 0.0] for i in range(n_e)], dtype=phys_dt)
     if twists is None:
-        twists = np.array([[0.17, 0.0, 0.0]], dtype=np.float64)
+        n_tw = int(n_twists)
+        if n_tw < 1:
+            raise ValueError(f"n_twists must be >= 1, got {n_twists!r}")
+        if n_tw == 1:
+            twists = np.array([[0.17, 0.0, 0.0]], dtype=np.float64)
+        else:
+            kx = (np.arange(n_tw, dtype=np.float64) + 0.5) / n_tw - 0.5
+            twists = np.stack([kx, np.zeros(n_tw, dtype=np.float64), np.zeros(n_tw, dtype=np.float64)], axis=-1)
     twists = np.asarray(twists, dtype=np.float64)
     ew = build_ewald_params(L_d, n_real=n_real, n_rec=n_rec, dtype=phys_dt, atoms=atoms, charges=None)
     kvecs_list = [get_closed_shell_kvecs(n_up, L_d, twist_frac=tw, dtype=phys_dt) for tw in twists]
@@ -2835,7 +2884,7 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                   kfac_centered=False,
                   spring_damping=1e-3, spring_mu=0.90,
                   spring_shuffle=False, spring_relax=1.0, spring_epochs=1,
-                  minsr_jac_dtype=None, minsr_damping_mode="lm", minsr_iso_damping=1e-3,
+                  minsr_jac_dtype=None, minsr_damping_mode="isotropic", minsr_iso_damping=1e-3,
                   minsr_spring_mu=0.0, minsr_gram_precision=None,
                   cg_damping=1e-3, cg_iters=20, cg_tol=1e-6, cg_mu=0.0,
                   mcmc_proposal="isotropic", mcmc_aniso_ratio=3.2,
@@ -2847,16 +2896,19 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
 
     - ``minsr``            : Exact full sample-space realified complex MinSR using a pre-centered
                              single-buffer 1x-O layout (supports float64/float32 Jacobian,
-                             LM/isotropic damping, exact full-batch projected SPRING momentum via
-                             ``minsr_spring_mu in [0, 1)``, and optional Gram-only precision override
-                             ``minsr_gram_precision`` e.g. ``"default"``/``"tf32"`` under global IEEE).
+                             ``isotropic`` [default, unbiased], ``adaptive`` [unbiased trace-scaled],
+                             or legacy ``lm`` [sample-diagonal, biased] damping, exact full-batch
+                             projected SPRING momentum via ``minsr_spring_mu in [0, 1)``, and
+                             optional Gram-only precision override ``minsr_gram_precision`` e.g.
+                             ``"default"``/``"tf32"`` under global IEEE).
     - ``streaming_kfac``   : Dual-pass micro-batched realified Fubini-Study KFAC
-                             (O(1) optimizer VRAM in n_walkers; optional centered G factors).
-    - ``streaming_spring`` : Block-Kaczmarz streaming SPRING (O(m * P) block Jacobian
-                             memory with exact Pass-2A global mean centering; optional shuffle,
-                             relaxation, and ``spring_epochs >= 1`` multi-epoch sweeps).
+                             (O(1) optimizer VRAM in n_walkers; per-twist centering; lr^2 trust region).
+    - ``streaming_spring`` : Dual Block-Kaczmarz streaming SPRING (O(m * P) block Jacobian
+                             and O(N_w) dual state with exact Pass-2A global mean centering;
+                             preserves exact Tikhonov damping across ``spring_epochs >= 1`` sweeps).
     - ``streaming_cgsr``   : Matrix-free micro-batched JVP/VJP Conjugate-Gradient SR
-                             (O(P) optimizer state, O(m * acts) workspace, micro-batch-invariant exact SR).
+                             (O(P) optimizer state, O(m * acts) workspace, micro-batch-invariant exact SR,
+                             with exact orthogonal projected momentum when ``cg_mu in (0, 1)``).
     - ``mcmc_proposal``    : ``"isotropic"`` (legacy default), ``"core_valence_aniso"`` (exact
                              detailed-balance core-valence distance-conditioned MH), or ``"auto"``.
     - ``clip_mode``        : ``"l2"`` (legacy Euclidean norm cap ``max_update_norm=0.80``) or
@@ -2869,12 +2921,23 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
     """
     if optimizer not in OPTIMIZERS:
         raise ValueError(f"optimizer must be one of {OPTIMIZERS}, got {optimizer!r}")
+    if minsr_damping_mode not in MINSR_DAMPING_MODES:
+        raise ValueError(f"minsr_damping_mode must be one of {MINSR_DAMPING_MODES}, got {minsr_damping_mode!r}")
+    if optimizer == "minsr" and minsr_damping_mode == "lm":
+        warnings.warn(
+            "minsr_damping_mode='lm' uses sample-diagonal damping which introduces sample-weighting bias; "
+            "prefer 'isotropic' (default) or 'adaptive' for unbiased variational updates.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if clip_mode not in CLIP_MODES:
         raise ValueError(f"clip_mode must be one of {CLIP_MODES}, got {clip_mode!r}")
     if int(spring_epochs) < 1:
         raise ValueError(f"spring_epochs must be >= 1, got {spring_epochs!r}")
     if not (0.0 <= float(minsr_spring_mu) < 1.0):
         raise ValueError(f"minsr_spring_mu must be in [0, 1), got {minsr_spring_mu!r}")
+    if not (0.0 <= float(cg_mu) < 1.0):
+        raise ValueError(f"cg_mu must be in [0, 1), got {cg_mu!r}")
 
     n_e, n_up = int(spec["n_e"]), int(spec["n_up"])
     n_dn = n_e - n_up
@@ -3045,7 +3108,10 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
             diag_idx = jnp.arange(2 * n_w)
             if minsr_damping_mode == "isotropic":
                 reg_vec = jnp.full((2 * n_w,), _const(minsr_iso_damping, pdt), dtype=pdt)
-            else:
+            elif minsr_damping_mode == "adaptive":
+                lam_adapt = _const(1e-3, pdt) * jnp.mean(T_mat[diag_idx, diag_idx]) + _const(minsr_iso_damping, pdt)
+                reg_vec = jnp.full((2 * n_w,), lam_adapt, dtype=pdt)
+            else:  # legacy sample-diagonal "lm"
                 reg_vec = _const(1e-3, pdt) * T_mat[diag_idx, diag_idx] + _const(1e-4, pdt)
             T_reg = T_mat.at[diag_idx, diag_idx].add(reg_vec)
 
@@ -3086,81 +3152,119 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                 p = jax.tree_util.tree_map(lambda param, v: param - v, p, new_opt)
 
         elif optimizer == "streaming_kfac":
-            d_chunks = d_flat.reshape(n_chunks, m)
+            # Per-twist centering in O(1) memory w.r.t. both n_walkers and n_twists
+            mb_tw = min(m, n_walkers)
+            while n_walkers % mb_tw != 0:
+                mb_tw -= 1
+            n_loc_c = n_walkers // mb_tw
+            inv_nwalkers = _const(1.0 / n_walkers, pdt)
+            inv_ntw = _const(1.0 / n_twists, pdt)
 
-            def kfac_chunk(acc, inp):
-                g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc = acc
-                rc, kc, dc = inp
-                gv, gr, gi, fsq, Aw, Gw, gzrw, gziw = jax.vmap(
-                    lambda rr, kv, de: _kfac_single_walker_stats(
-                        p, rr, kv, de, L, n_e, n_up, atoms, charges, tdt, pdt
-                    )
-                )(rc, kc, dc)
-                sum0 = lambda x: jnp.sum(x, axis=0)
-                g_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), g_acc, gv)
-                gr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gr_acc, gr)
-                gi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gi_acc, gi)
-                f_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), f_acc, fsq)
-                A_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), A_acc, Aw)
-                G_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), G_acc, Gw)
-                gzr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzr_acc, gzrw)
-                gzi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzi_acc, gziw)
-                return (g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc), None
+            def kfac_twist(tw_acc, inp_tw):
+                g_tw_acc, A_tw_acc, G_tw_acc, F_tw_acc = tw_acc
+                r_tw, kv_tw, d_tw_i = inp_tw
+                rc_tw = r_tw.reshape(n_loc_c, mb_tw, n_e, 3)
+                dc_tw = d_tw_i.reshape(n_loc_c, mb_tw)
+                kc_mb = jnp.broadcast_to(kv_tw[None, :, :], (mb_tw, kv_tw.shape[0], 3))
 
-            gz_zero = {
-                k: jnp.zeros(opt_state["G"][k].shape[:-1], dtype=pdt)
-                for k in opt_state["G"].keys()
-            }
-            init_acc = (
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                def kfac_chunk(acc, inp):
+                    g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc = acc
+                    rc, dc = inp
+                    gv, gr, gi, fsq, Aw, Gw, gzrw, gziw = jax.vmap(
+                        lambda rr, kv, de: _kfac_single_walker_stats(
+                            p, rr, kv, de, L, n_e, n_up, atoms, charges, tdt, pdt
+                        )
+                    )(rc, kc_mb, dc)
+                    sum0 = lambda x: jnp.sum(x, axis=0)
+                    g_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), g_acc, gv)
+                    gr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gr_acc, gr)
+                    gi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gi_acc, gi)
+                    f_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), f_acc, fsq)
+                    A_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), A_acc, Aw)
+                    G_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), G_acc, Gw)
+                    gzr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzr_acc, gzrw)
+                    gzi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzi_acc, gziw)
+                    return (g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc), None
+
+                gz_zero = {
+                    k: jnp.zeros(opt_state["G"][k].shape[:-1], dtype=pdt)
+                    for k in opt_state["G"].keys()
+                }
+                init_acc = (
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(jnp.zeros_like, opt_state["A"]),
+                    jax.tree_util.tree_map(jnp.zeros_like, opt_state["G"]),
+                    gz_zero,
+                    jax.tree_util.tree_map(jnp.zeros_like, gz_zero),
+                )
+                (g_sum, gr_sum, gi_sum, f_sum, A_sum, G_sum, gzr_sum, gzi_sum), _ = lax.scan(
+                    kfac_chunk, init_acc, (rc_tw, dc_tw)
+                )
+                g_t = jax.tree_util.tree_map(lambda x: x * inv_nwalkers, g_sum)
+                mu_re_t = jax.tree_util.tree_map(lambda x: x * inv_nwalkers, gr_sum)
+                mu_im_t = jax.tree_util.tree_map(lambda x: x * inv_nwalkers, gi_sum)
+                F_t = jax.tree_util.tree_map(
+                    lambda fs, mr, mi: jnp.maximum(fs * inv_nwalkers - mr ** 2 - mi ** 2, _const(0.0, pdt)),
+                    f_sum, mu_re_t, mu_im_t,
+                )
+                A_t = jax.tree_util.tree_map(lambda x: x * inv_nwalkers, A_sum)
+                G_t = jax.tree_util.tree_map(lambda x: x * inv_nwalkers, G_sum)
+                if kfac_centered:
+                    G_centered = {}
+                    for k in G_t.keys():
+                        n_loc_k = _const(kfac_n_loc[k], pdt)
+                        mr_k = gzr_sum[k] * inv_nwalkers
+                        mi_k = gzi_sum[k] * inv_nwalkers
+                        if mr_k.ndim == 1:
+                            corr = n_loc_k * (jnp.outer(mr_k, mr_k) + jnp.outer(mi_k, mi_k))
+                        else:
+                            # Orbital heads: (n_det, n_sig) -> (n_det, n_sig, n_sig)
+                            corr = n_loc_k * (
+                                jnp.einsum("ki,kj->kij", mr_k, mr_k)
+                                + jnp.einsum("ki,kj->kij", mi_k, mi_k)
+                            )
+                        G_centered[k] = G_t[k] - corr
+                    G_t = G_centered
+                return (
+                    jax.tree_util.tree_map(lambda a, b: a + b, g_tw_acc, g_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, A_tw_acc, A_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, G_tw_acc, G_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, F_tw_acc, F_t),
+                ), None
+
+            init_tw_acc = (
                 jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
                 jax.tree_util.tree_map(jnp.zeros_like, opt_state["A"]),
                 jax.tree_util.tree_map(jnp.zeros_like, opt_state["G"]),
-                gz_zero,
-                jax.tree_util.tree_map(jnp.zeros_like, gz_zero),
+                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
             )
-            (g_sum, gr_sum, gi_sum, f_sum, A_sum, G_sum, gzr_sum, gzi_sum), _ = lax.scan(
-                kfac_chunk, init_acc, (r_chunks, k_chunks, d_chunks)
+            (g_tw_sum, A_tw_sum, G_tw_sum, F_tw_sum), _ = lax.scan(
+                kfac_twist, init_tw_acc, (w_all, kvecs_arr, d_tw)
             )
-            grad_mean = jax.tree_util.tree_map(lambda x: x * inv_nw, g_sum)
-            mu_re = jax.tree_util.tree_map(lambda x: x * inv_nw, gr_sum)
-            mu_im = jax.tree_util.tree_map(lambda x: x * inv_nw, gi_sum)
-            F_diag_cur = jax.tree_util.tree_map(
-                lambda fs, mr, mi: jnp.maximum(fs * inv_nw - mr ** 2 - mi ** 2, _const(0.0, pdt)),
-                f_sum, mu_re, mu_im,
-            )
-            A_cur = jax.tree_util.tree_map(lambda x: x * inv_nw, A_sum)
-            G_cur = jax.tree_util.tree_map(lambda x: x * inv_nw, G_sum)
-            if kfac_centered:
-                G_centered = {}
-                for k in G_cur.keys():
-                    n_loc_k = _const(kfac_n_loc[k], pdt)
-                    mr_k = gzr_sum[k] * inv_nw
-                    mi_k = gzi_sum[k] * inv_nw
-                    if mr_k.ndim == 1:
-                        corr = n_loc_k * (jnp.outer(mr_k, mr_k) + jnp.outer(mi_k, mi_k))
-                    else:
-                        # Orbital heads: (n_det, n_sig) -> (n_det, n_sig, n_sig)
-                        corr = n_loc_k * (
-                            jnp.einsum("ki,kj->kij", mr_k, mr_k)
-                            + jnp.einsum("ki,kj->kij", mi_k, mi_k)
-                        )
-                    G_centered[k] = G_cur[k] - corr
-                G_cur = G_centered
+            grad_mean = jax.tree_util.tree_map(lambda x: x * inv_ntw, g_tw_sum)
+            A_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, A_tw_sum)
+            G_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, G_tw_sum)
+            F_diag_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, F_tw_sum)
 
-            dp, new_opt = _kfac_solve_update(
+            dp, new_opt, tr_scale, sq_norm_k = _kfac_solve_update(
                 p, grad_mean, A_cur, G_cur, F_diag_cur, opt_state,
                 damping=kfac_damping, cov_ema_decay=kfac_ema_decay,
-                norm_constraint=kfac_norm_constraint, phys_dtype=pdt,
+                norm_constraint=kfac_norm_constraint, lr=lr_p, phys_dtype=pdt,
             )
-            if return_metrics:
-                dp_flat_k, _ = ravel_pytree(dp)
-                dp_l2_raw = jnp.linalg.norm(dp_flat_k)
-                sq_k = sum(jnp.sum(grad_mean[k].astype(pdt) * dp[k]) for k in p.keys())
-                dp_fs_raw = jnp.sqrt(jnp.maximum(sq_k, _const(0.0, pdt)))
-                clip_scale = _const(1.0, pdt)
+            if max_update_norm is not None or return_metrics:
+                dp_flat_k, unflatten_k = ravel_pytree(dp)
+                dp_l2_post = jnp.linalg.norm(dp_flat_k)
+                dp_l2_raw = dp_l2_post / jnp.maximum(tr_scale, _const(1e-12, pdt))
+                if max_update_norm is not None:
+                    l2_s = jnp.minimum(_const(1.0, pdt), _const(l2_cap, pdt) / (dp_l2_post + _const(1e-8, pdt)))
+                    dp = unflatten_k(dp_flat_k * l2_s)
+                    clip_scale = tr_scale * l2_s
+                else:
+                    clip_scale = tr_scale
+                dp_fs_raw = jnp.sqrt(jnp.maximum(sq_norm_k, _const(0.0, pdt)))
             beta = _const(momentum_beta, pdt)
             vel = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state["vel"], dp)
             new_opt["vel"] = vel
@@ -3171,7 +3275,6 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
             # O(P) state, O(m * activations) transient workspace, ZERO O(2*N_w*P) or O(m*P) Jacobian!
             tw_idx_flat = jnp.repeat(jnp.arange(n_twists), n_walkers)
             tw_chunks = tw_idx_flat.reshape(n_chunks, m)
-            d_chunks = d_flat.reshape(n_chunks, m)
             p_flat_ref, unflatten = ravel_pytree(p)
 
             # Pass 2A: exact per-twist mean Re/Im gradients AND exact variational gradient g_var in O(P) memory
@@ -3245,11 +3348,11 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                         )(rc, kc)
                         return jnp.real(lps).astype(pdt), jnp.imag(lps).astype(pdt)
 
-                    _, (q_re, q_im) = jax.jvp(f_mb, (p,), (v_tree,))
+                    _, f_lin = jax.linearize(f_mb, p)
+                    q_re, q_im = f_lin(v_tree)
                     qt_re = q_re - mu_re_dot_v[twc]
                     qt_im = q_im - mu_im_dot_v[twc]
-                    _, vjp_fn = jax.vjp(f_mb, p)
-                    (g_mb,) = vjp_fn((qt_re, qt_im))
+                    (g_mb,) = jax.linear_transpose(f_lin, p)((qt_re, qt_im))
                     out_tree = jax.tree_util.tree_map(lambda a, b: a + b.astype(pdt), out_tree, g_mb)
                     # Track exact per-twist residual sums for numerical zero-mean enforcement
                     q_re_sum = q_re_sum.at[twc].add(qt_re)
@@ -3266,13 +3369,16 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                 corr_flat = (qre_tw @ mu_re_tw) + (qim_tw @ mu_im_tw)
                 return inv_nw * (sum_flat.astype(pdt) - corr_flat) + lam_cg * v_flat
 
-            # Conjugate Gradient solver (warm-startable via cg_mu)
+            # Conjugate Gradient solver with exact SPRING orthogonal projected momentum when cg_mu > 0:
+            # (S + lam I) dp = rhs_g + lam * x0  <=>  dp = x0 + (S + lam I)^{-1} (rhs_g - S x0)
             prev_dp_flat, _ = ravel_pytree(opt_state["vel"])
+            has_cg_mu = float(cg_mu) > 0.0
             x0 = _const(cg_mu, pdt) * prev_dp_flat.astype(pdt)
-            r0 = rhs_g - (fs_matvec(x0) if cg_mu != 0.0 else jnp.zeros_like(rhs_g))
+            b_rhs = (rhs_g + lam_cg * x0) if has_cg_mu else rhs_g
+            r0 = (b_rhs - fs_matvec(x0)) if has_cg_mu else rhs_g
             p0 = r0
             rs0 = jnp.dot(r0, r0)
-            tol_sq = _const(cg_tol ** 2, pdt) * jnp.maximum(jnp.dot(rhs_g, rhs_g), _const(1e-24, pdt))
+            tol_sq = _const(cg_tol ** 2, pdt) * jnp.maximum(jnp.dot(b_rhs, b_rhs), _const(1e-24, pdt))
 
             def cg_body(state, _):
                 x_c, r_c, p_c, rs_c = state
@@ -3289,18 +3395,22 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
 
             (dp_flat, r_final, _, _), _ = lax.scan(cg_body, (x0, r0, p0, rs0), None, length=int(cg_iters))
             # Exact zero-extra-matvec Fubini-Study norm via CG residual identity:
-            # (S + lam I) dp = rhs_g - r_final => dp^T S dp = dp^T (rhs_g - r_final) - lam ||dp||^2
+            # (S + lam I) dp = b_rhs - r_final => dp^T S dp = dp^T (b_rhs - r_final) - lam ||dp||^2
             if clip_mode == "fubini_study" or return_metrics:
-                fs_sq = jnp.dot(dp_flat, rhs_g - r_final) - lam_cg * jnp.dot(dp_flat, dp_flat)
+                fs_sq = jnp.dot(dp_flat, b_rhs - r_final) - lam_cg * jnp.dot(dp_flat, dp_flat)
                 dp_fs_raw = jnp.sqrt(jnp.maximum(fs_sq, _const(0.0, pdt)))
             else:
                 dp_fs_raw = _const(0.0, pdt)
             dp_flat, dp_l2_raw, dp_fs_raw, clip_scale = _apply_trust_region(dp_flat, dp_fs_raw, lr_p)
             dp = unflatten(dp_flat)
-            beta = _const(momentum_beta, pdt)
-            vel = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state["vel"], dp)
-            p = jax.tree_util.tree_map(lambda param, v: param - v, p, vel)
-            new_opt = {"vel": vel, "step": opt_state["step"] + jnp.int32(1)}
+            if has_cg_mu:
+                p = jax.tree_util.tree_map(lambda param, d: param - lr_p * d, p, dp)
+                new_opt = {"vel": dp, "step": opt_state["step"] + jnp.int32(1)}
+            else:
+                beta = _const(momentum_beta, pdt)
+                vel = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state["vel"], dp)
+                p = jax.tree_util.tree_map(lambda param, v: param - v, p, vel)
+                new_opt = {"vel": vel, "step": opt_state["step"] + jnp.int32(1)}
 
         else:  # optimizer == "streaming_spring"
             # Pass 2A: exact per-twist mean Re/Im gradients in O(P) memory (scalar sum grad!)
@@ -3343,16 +3453,18 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
 
             mu_re_tw, mu_im_tw = lax.map(mean_grad_tw, (w_all, kvecs_arr))  # (n_twists, P)
 
-            # Pass 2B: Streaming Block-Kaczmarz SPRING (O(2*m*P) memory, never materializes 2*N_w*P!)
+            # Pass 2B: Dual Block-Kaczmarz SPRING (O(2*m*P) Jacobian + O(N_w) dual state;
+            # preserves exact isotropic Tikhonov damping lam_sp across multi-epoch sweeps)
             prev_dp_flat, unflatten = ravel_pytree(opt_state["vel"])
             dp_init = _const(spring_mu, pdt) * prev_dp_flat.astype(pdt)
             lam_sp = _const(spring_damping, pdt)
             relax_sp = _const(spring_relax, pdt)
-            inv_m = _const(1.0 / m, pdt)
             eye_2m = jnp.eye(2 * m, dtype=pdt)
+            all_idx = jnp.arange(n_w)
 
-            def spring_block_body(dp_cur, inp):
-                rc, kc, dc, twc = inp
+            def spring_block_body(carry_sp, inp):
+                dp_cur, v_re, v_im = carry_sp
+                rc, kc, dc, twc, idx_c = inp
                 g_re, g_im = jax.vmap(
                     lambda rr, kv: _log_psi_re_im_grads_single(p, rr, kv, L, n_up, atoms, tdt, pdt, charges=charges)
                 )(rc, kc)
@@ -3361,14 +3473,18 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                 O_blk = jnp.concatenate([u_re, u_im], axis=0)           # (2*m, P)
                 rhs_blk = jnp.concatenate([_const(2.0, pdt) * jnp.real(dc),
                                            _const(2.0, pdt) * jnp.imag(dc)], axis=0)
-                # Regularized Block-Kaczmarz SPRING projection onto current micro-batch
-                T_blk = inv_m * (O_blk @ O_blk.T)
-                reg_blk = jnp.diag(_const(1e-3, pdt) * jnp.diag(T_blk)) + lam_sp * eye_2m
-                resid = rhs_blk - (O_blk @ dp_cur)
-                xi = jax.scipy.linalg.solve(T_blk + reg_blk, resid, assume_a="pos")
-                dp_next = dp_cur + (relax_sp * inv_m) * (O_blk.T @ xi)
-                return dp_next, None
+                v_blk = jnp.concatenate([v_re[idx_c], v_im[idx_c]], axis=0)
+                # Dual Block-Kaczmarz update maintaining dp_cur = dp_init + (1/N_w) O^T v
+                T_blk = inv_nw * (O_blk @ O_blk.T)
+                resid = rhs_blk - (O_blk @ dp_cur) - lam_sp * v_blk
+                dv = jax.scipy.linalg.solve(T_blk + lam_sp * eye_2m, resid, assume_a="pos")
+                dv_r = relax_sp * dv
+                v_re_next = v_re.at[idx_c].add(dv_r[:m])
+                v_im_next = v_im.at[idx_c].add(dv_r[m:])
+                dp_next = dp_cur + inv_nw * (O_blk.T @ dv_r)
+                return (dp_next, v_re_next, v_im_next), None
 
+            init_sp = (dp_init, jnp.zeros((n_w,), dtype=pdt), jnp.zeros((n_w,), dtype=pdt))
             if int(spring_epochs) == 1:
                 if spring_shuffle:
                     perm = jax.random.permutation(k_shuf, n_w)
@@ -3376,34 +3492,39 @@ def make_vmc_step(spec, micro_batch, coord_block_size=None, scan_dets=False,
                     k_sp = k_flat[perm].reshape(n_chunks, m, kvecs_arr.shape[1], 3)
                     d_sp = d_flat[perm].reshape(n_chunks, m)
                     tw_sp = tw_idx_flat[perm].reshape(n_chunks, m)
+                    idx_sp = perm.reshape(n_chunks, m)
                 else:
                     r_sp = r_chunks
                     k_sp = k_chunks
                     d_sp = d_flat.reshape(n_chunks, m)
                     tw_sp = tw_idx_flat.reshape(n_chunks, m)
-                dp_flat, _ = lax.scan(spring_block_body, dp_init, (r_sp, k_sp, d_sp, tw_sp))
+                    idx_sp = all_idx.reshape(n_chunks, m)
+                (dp_flat, _, _), _ = lax.scan(spring_block_body, init_sp, (r_sp, k_sp, d_sp, tw_sp, idx_sp))
             else:
-                # Multi-epoch randomized Block-Kaczmarz sweeps eliminating single-epoch overwrite distortion
+                # Multi-epoch randomized Dual Block-Kaczmarz sweeps converging to exact isotropic SPRING
                 epoch_keys = jax.random.split(k_shuf, int(spring_epochs))
                 d_chunks_sp = d_flat.reshape(n_chunks, m)
                 tw_chunks_sp = tw_idx_flat.reshape(n_chunks, m)
+                idx_chunks_sp = all_idx.reshape(n_chunks, m)
 
-                def spring_epoch_body(dp_ep, k_ep):
+                def spring_epoch_body(sp_ep, k_ep):
                     if spring_shuffle:
                         perm = jax.random.permutation(k_ep, n_w)
                         r_ep = r_flat[perm].reshape(n_chunks, m, n_e, 3)
                         k_ep_c = k_flat[perm].reshape(n_chunks, m, kvecs_arr.shape[1], 3)
                         d_ep = d_flat[perm].reshape(n_chunks, m)
                         tw_ep = tw_idx_flat[perm].reshape(n_chunks, m)
+                        idx_ep = perm.reshape(n_chunks, m)
                     else:
                         r_ep = r_chunks
                         k_ep_c = k_chunks
                         d_ep = d_chunks_sp
                         tw_ep = tw_chunks_sp
-                    dp_out, _ = lax.scan(spring_block_body, dp_ep, (r_ep, k_ep_c, d_ep, tw_ep))
-                    return dp_out, None
+                        idx_ep = idx_chunks_sp
+                    sp_out, _ = lax.scan(spring_block_body, sp_ep, (r_ep, k_ep_c, d_ep, tw_ep, idx_ep))
+                    return sp_out, None
 
-                dp_flat, _ = lax.scan(spring_epoch_body, dp_init, epoch_keys)
+                (dp_flat, _, _), _ = lax.scan(spring_epoch_body, init_sp, epoch_keys)
 
             if clip_mode == "fubini_study" or return_metrics:
                 dp_tree_tmp = unflatten(dp_flat)
@@ -3558,27 +3679,41 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
                           scan_dets=False, momentum_beta=0.85, optimizer="minsr",
                           kfac_damping=1e-3, kfac_ema_decay=0.95, kfac_norm_constraint=1e-3,
                           kfac_centered=False, minsr_jac_dtype=None,
-                          minsr_damping_mode="lm", minsr_iso_damping=1e-3,
+                          minsr_damping_mode="isotropic", minsr_iso_damping=1e-3,
                           minsr_spring_mu=0.0, minsr_gram_precision=None,
+                          cg_damping=1e-3, cg_iters=20, cg_tol=1e-6, cg_mu=0.0,
                           mcmc_proposal="isotropic", mcmc_aniso_ratio=3.2,
                           mcmc_aniso_rc=None, mcmc_aniso_z_thresh=1.5,
                           clip_mode="l2", max_update_norm=None, fs_norm_constraint=0.10,
                           coupling_guard=True, return_metrics=False,
                           bloch_strategy="auto", donate_carry=False):
-    """Exact data-parallel multi-GPU VMC step supporting both ``minsr`` and ``streaming_kfac``.
+    """Exact data-parallel multi-GPU VMC step supporting ``minsr``, ``streaming_kfac``, and ``streaming_cgsr``.
 
     Supports single-buffer pre-centered 1x-O MinSR, ``minsr_jac_dtype`` (``float64``/``float32``),
-    ``minsr_damping_mode`` (``lm``/``isotropic``), ``minsr_spring_mu`` exact projected momentum,
-    and ``minsr_gram_precision`` Gram-only matmul precision override.
+    ``minsr_damping_mode`` (``isotropic`` [default, unbiased] / ``adaptive`` / legacy ``lm``),
+    ``minsr_spring_mu`` exact projected momentum, ``minsr_gram_precision`` Gram-only matmul precision
+    override, per-twist centered ``streaming_kfac`` with ``lr^2`` trust region, and matrix-free
+    ``streaming_cgsr`` with exact SPRING orthogonal projected momentum.
     When ``donate_carry=True``, compiles with ``donate_argnums=(0,)`` so XLA reuses sharded carry
     buffers in place across steps.
     """
-    if optimizer not in ("minsr", "streaming_kfac"):
-        raise ValueError("make_sharded_vmc_step supports optimizer in ('minsr', 'streaming_kfac')")
+    if optimizer not in ("minsr", "streaming_kfac", "streaming_cgsr"):
+        raise ValueError("make_sharded_vmc_step supports optimizer in ('minsr', 'streaming_kfac', 'streaming_cgsr')")
+    if minsr_damping_mode not in MINSR_DAMPING_MODES:
+        raise ValueError(f"minsr_damping_mode must be one of {MINSR_DAMPING_MODES}, got {minsr_damping_mode!r}")
+    if optimizer == "minsr" and minsr_damping_mode == "lm":
+        warnings.warn(
+            "minsr_damping_mode='lm' uses sample-diagonal damping which introduces sample-weighting bias; "
+            "prefer 'isotropic' (default) or 'adaptive' for unbiased variational updates.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if clip_mode not in CLIP_MODES:
         raise ValueError(f"clip_mode must be one of {CLIP_MODES}, got {clip_mode!r}")
     if not (0.0 <= float(minsr_spring_mu) < 1.0):
         raise ValueError(f"minsr_spring_mu must be in [0, 1), got {minsr_spring_mu!r}")
+    if not (0.0 <= float(cg_mu) < 1.0):
+        raise ValueError(f"cg_mu must be in [0, 1), got {cg_mu!r}")
 
     n_dev = int(jax.local_device_count() if n_devices is None else n_devices)
     n_e, n_up = int(spec["n_e"]), int(spec["n_up"])
@@ -3687,6 +3822,21 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
             el_global = el_loc
             d_loc = jax.vmap(ref_clip_and_center_el)(el_loc)
 
+        inv_nw = _const(1.0 / n_w, pdt)
+
+        def _apply_trust_region_sh(dp_flat_in, dp_fs_in):
+            dp_l2 = jnp.linalg.norm(dp_flat_in)
+            scale_l2 = jnp.minimum(_const(1.0, pdt), _const(l2_cap, pdt) / (dp_l2 + _const(1e-8, pdt)))
+            if clip_mode == "fubini_study":
+                scale_fs = jnp.minimum(
+                    _const(1.0, pdt),
+                    _const(fs_norm_constraint, pdt) / (jnp.abs(lr_p) * dp_fs_in + _const(1e-12, pdt)),
+                )
+                scale = jnp.minimum(scale_fs, scale_l2)
+            else:
+                scale = scale_l2
+            return dp_flat_in * scale, dp_l2, dp_fs_in, scale
+
         if optimizer == "minsr":
             p_flat_ref, unflatten_p = ravel_pytree(p)
             n_params_flat = p_flat_ref.shape[0]
@@ -3750,7 +3900,6 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
                 _const(2.0, pdt) * jnp.imag(d_loc_chunks),
             ], axis=1).reshape(B_loc)
 
-            inv_nw = _const(1.0 / n_w, pdt)
             if n_dev == 1:
                 T_mat = inv_nw * lax.dot_general(
                     U_loc, U_loc, (((1,), (1,)), ((), ())), precision=gram_prec
@@ -3774,7 +3923,10 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
             diag_idx = jnp.arange(n_dev * B_loc)
             if minsr_damping_mode == "isotropic":
                 reg_vec = jnp.full((n_dev * B_loc,), _const(minsr_iso_damping, pdt), dtype=pdt)
-            else:
+            elif minsr_damping_mode == "adaptive":
+                lam_adapt = _const(1e-3, pdt) * jnp.mean(T_mat[diag_idx, diag_idx]) + _const(minsr_iso_damping, pdt)
+                reg_vec = jnp.full((n_dev * B_loc,), lam_adapt, dtype=pdt)
+            else:  # legacy sample-diagonal "lm"
                 reg_vec = _const(1e-3, pdt) * T_mat[diag_idx, diag_idx] + _const(1e-4, pdt)
             T_reg = T_mat.at[diag_idx, diag_idx].add(reg_vec)
 
@@ -3800,22 +3952,12 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
                         "dev",
                     )
                 dp_flat = dp_prior + dp_corr
-                dp_l2_raw = jnp.linalg.norm(dp_flat)
-                scale_l2 = jnp.minimum(_const(1.0, pdt), _const(l2_cap, pdt) / (dp_l2_raw + _const(1e-8, pdt)))
                 if clip_mode == "fubini_study" or return_metrics:
                     O_dp = u_prior_g + (T_mat @ v_coeff)
                     dp_fs_raw = jnp.sqrt(jnp.maximum(inv_nw * jnp.dot(O_dp, O_dp), _const(0.0, pdt)))
                 else:
                     dp_fs_raw = _const(0.0, pdt)
-                if clip_mode == "fubini_study":
-                    scale_fs = jnp.minimum(
-                        _const(1.0, pdt),
-                        _const(fs_norm_constraint, pdt) / (jnp.abs(lr_p) * dp_fs_raw + _const(1e-12, pdt)),
-                    )
-                    clip_scale = jnp.minimum(scale_fs, scale_l2)
-                else:
-                    clip_scale = scale_l2
-                dp_flat = dp_flat * clip_scale
+                dp_flat, dp_l2_raw, dp_fs_raw, clip_scale = _apply_trust_region_sh(dp_flat, dp_fs_raw)
                 dp = unflatten(dp_flat)
                 new_opt = dp
                 p = jax.tree_util.tree_map(lambda param, d: param - lr_p * d, p, dp)
@@ -3834,117 +3976,290 @@ def make_sharded_vmc_step(spec, micro_batch, n_devices=None, coord_block_size=No
                         "dev",
                     )
 
-                dp_l2_raw = jnp.linalg.norm(dp_flat)
-                scale_l2 = jnp.minimum(_const(1.0, pdt), _const(l2_cap, pdt) / (dp_l2_raw + _const(1e-8, pdt)))
                 if clip_mode == "fubini_study" or return_metrics:
                     Tv = T_mat @ v_coeff
                     dp_fs_raw = jnp.sqrt(jnp.maximum(inv_nw * jnp.dot(Tv, Tv), _const(0.0, pdt)))
                 else:
                     dp_fs_raw = _const(0.0, pdt)
-                if clip_mode == "fubini_study":
-                    scale_fs = jnp.minimum(
-                        _const(1.0, pdt),
-                        _const(fs_norm_constraint, pdt) / (jnp.abs(lr_p) * dp_fs_raw + _const(1e-12, pdt)),
-                    )
-                    clip_scale = jnp.minimum(scale_fs, scale_l2)
-                else:
-                    clip_scale = scale_l2
-                dp_flat = dp_flat * clip_scale
+                dp_flat, dp_l2_raw, dp_fs_raw, clip_scale = _apply_trust_region_sh(dp_flat, dp_fs_raw)
                 dp = unflatten_p(dp_flat)
                 beta = _const(momentum_beta, pdt)
                 new_opt = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state, dp)
                 p = jax.tree_util.tree_map(lambda param, v: param - v, p, new_opt)
 
+        elif optimizer == "streaming_cgsr":
+            # Exact sharded matrix-free CG-SR with SPRING projected momentum (O(P) state)
+            tw_idx_loc = jnp.repeat(jnp.arange(n_twists), n_loc_per_tw)
+            tw_chunks_loc = tw_idx_loc.reshape(n_chunks, m)
+            p_flat_ref, unflatten = ravel_pytree(p)
+
+            mb_tw = min(m, n_loc_per_tw)
+            while n_loc_per_tw % mb_tw != 0:
+                mb_tw -= 1
+            n_loc_c = n_loc_per_tw // mb_tw
+            inv_loc_w = _const(1.0 / n_loc_per_tw, pdt)
+
+            def mean_and_var_tw_loc(inp_tw):
+                r_tw, kv_tw, d_tw_i = inp_tw
+                rc_tw = r_tw.reshape(n_loc_c, mb_tw, n_e, 3)
+                dc_tw = d_tw_i.reshape(n_loc_c, mb_tw)
+
+                def eval_mb(q, r_mb):
+                    lps = jax.vmap(
+                        lambda rr: ref_log_psi_complex(
+                            q, rr, kv_tw, kv_tw, L, n_up, atoms=atoms, charges=charges,
+                            trunk_dtype=tdt, phys_dtype=pdt,
+                        )
+                    )(r_mb)
+                    return jnp.real(lps).astype(pdt), jnp.imag(lps).astype(pdt)
+
+                def acc_mb(acc, inp):
+                    sre, sim, gvar = acc
+                    r_mb, d_mb = inp
+                    _, vjp_fn = jax.vjp(lambda q: eval_mb(q, r_mb), p)
+                    ones_m = jnp.ones((mb_tw,), dtype=pdt)
+                    zeros_m = jnp.zeros((mb_tw,), dtype=pdt)
+                    (gr,) = vjp_fn((ones_m, zeros_m))
+                    (gi,) = vjp_fn((zeros_m, ones_m))
+                    w_re = _const(2.0, pdt) * jnp.real(d_mb).astype(pdt)
+                    w_im = _const(2.0, pdt) * jnp.imag(d_mb).astype(pdt)
+                    (gv,) = vjp_fn((w_re, w_im))
+                    return (
+                        jax.tree_util.tree_map(lambda a, b: a + b.astype(pdt), sre, gr),
+                        jax.tree_util.tree_map(lambda a, b: a + b.astype(pdt), sim, gi),
+                        jax.tree_util.tree_map(lambda a, b: a + b.astype(pdt), gvar, gv),
+                    ), None
+
+                z0 = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p)
+                (sre, sim, gvar), _ = lax.scan(acc_mb, (z0, z0, z0), (rc_tw, dc_tw))
+                mre_flat, _ = ravel_pytree(jax.tree_util.tree_map(lambda x: x * inv_loc_w, sre))
+                mim_flat, _ = ravel_pytree(jax.tree_util.tree_map(lambda x: x * inv_loc_w, sim))
+                gv_raw_flat, _ = ravel_pytree(jax.tree_util.tree_map(lambda x: x * inv_loc_w, gvar))
+                dre_loc = _const(2.0, pdt) * jnp.mean(jnp.real(d_tw_i).astype(pdt))
+                dim_loc = _const(2.0, pdt) * jnp.mean(jnp.imag(d_tw_i).astype(pdt))
+                return (
+                    mre_flat.astype(pdt), mim_flat.astype(pdt),
+                    gv_raw_flat.astype(pdt), dre_loc, dim_loc,
+                )
+
+            mu_re_tw, mu_im_tw, gv_raw_tw, dre_tw, dim_tw = lax.map(
+                mean_and_var_tw_loc, (w_loc, kvecs_arr, d_loc)
+            )
+            if n_dev > 1:
+                mu_re_tw = lax.pmean(mu_re_tw, "dev")
+                mu_im_tw = lax.pmean(mu_im_tw, "dev")
+                gv_raw_tw = lax.pmean(gv_raw_tw, "dev")
+                dre_tw = lax.pmean(dre_tw, "dev")
+                dim_tw = lax.pmean(dim_tw, "dev")
+            gv_tw = gv_raw_tw - dre_tw[:, None] * mu_re_tw - dim_tw[:, None] * mu_im_tw
+            rhs_g = jnp.mean(gv_tw, axis=0)
+            lam_cg = _const(cg_damping, pdt)
+
+            def fs_matvec(v_flat):
+                v_tree = unflatten(v_flat)
+                mu_re_dot_v = mu_re_tw @ v_flat
+                mu_im_dot_v = mu_im_tw @ v_flat
+
+                def mv_chunk(acc, inp):
+                    out_tree, q_re_sum, q_im_sum = acc
+                    rc, kc, twc = inp
+
+                    def f_mb(q):
+                        lps = jax.vmap(
+                            lambda rr, kv: ref_log_psi_complex(
+                                q, rr, kv, kv, L, n_up, atoms=atoms, charges=charges,
+                                trunk_dtype=tdt, phys_dtype=pdt,
+                            )
+                        )(rc, kc)
+                        return jnp.real(lps).astype(pdt), jnp.imag(lps).astype(pdt)
+
+                    _, f_lin = jax.linearize(f_mb, p)
+                    q_re, q_im = f_lin(v_tree)
+                    qt_re = q_re - mu_re_dot_v[twc]
+                    qt_im = q_im - mu_im_dot_v[twc]
+                    (g_mb,) = jax.linear_transpose(f_lin, p)((qt_re, qt_im))
+                    out_tree = jax.tree_util.tree_map(lambda a, b: a + b.astype(pdt), out_tree, g_mb)
+                    q_re_sum = q_re_sum.at[twc].add(qt_re)
+                    q_im_sum = q_im_sum.at[twc].add(qt_im)
+                    return (out_tree, q_re_sum, q_im_sum), None
+
+                z_tree = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p)
+                z_tw = jnp.zeros((n_twists,), dtype=pdt)
+                (sum_tree, qre_tw, qim_tw), _ = lax.scan(
+                    mv_chunk, (z_tree, z_tw, z_tw), (r_chunks, k_chunks, tw_chunks_loc)
+                )
+                sum_flat, _ = ravel_pytree(sum_tree)
+                corr_flat = (qre_tw @ mu_re_tw) + (qim_tw @ mu_im_tw)
+                local_vec = sum_flat.astype(pdt) - corr_flat
+                global_vec = lax.psum(local_vec, "dev") if n_dev > 1 else local_vec
+                return inv_nw * global_vec + lam_cg * v_flat
+
+            prev_dp_flat, _ = ravel_pytree(opt_state["vel"])
+            has_cg_mu = float(cg_mu) > 0.0
+            x0 = _const(cg_mu, pdt) * prev_dp_flat.astype(pdt)
+            b_rhs = (rhs_g + lam_cg * x0) if has_cg_mu else rhs_g
+            r0 = (b_rhs - fs_matvec(x0)) if has_cg_mu else rhs_g
+            p0 = r0
+            rs0 = jnp.dot(r0, r0)
+            tol_sq = _const(cg_tol ** 2, pdt) * jnp.maximum(jnp.dot(b_rhs, b_rhs), _const(1e-24, pdt))
+
+            def cg_body(state, _):
+                x_c, r_c, p_c, rs_c = state
+                active = rs_c > tol_sq
+                Ap = lax.cond(active, fs_matvec, lambda v: jnp.zeros_like(v), p_c)
+                pAp = jnp.maximum(jnp.dot(p_c, Ap), _const(1e-30, pdt))
+                alpha = jnp.where(active, rs_c / pAp, _const(0.0, pdt))
+                x_n = x_c + alpha * p_c
+                r_n = r_c - alpha * Ap
+                rs_n = jnp.dot(r_n, r_n)
+                beta_cg = jnp.where(active, rs_n / jnp.maximum(rs_c, _const(1e-30, pdt)), _const(0.0, pdt))
+                p_n = jnp.where(active, r_n + beta_cg * p_c, p_c)
+                return (x_n, r_n, p_n, rs_n), None
+
+            (dp_flat, r_final, _, _), _ = lax.scan(cg_body, (x0, r0, p0, rs0), None, length=int(cg_iters))
+            if clip_mode == "fubini_study" or return_metrics:
+                fs_sq = jnp.dot(dp_flat, b_rhs - r_final) - lam_cg * jnp.dot(dp_flat, dp_flat)
+                dp_fs_raw = jnp.sqrt(jnp.maximum(fs_sq, _const(0.0, pdt)))
+            else:
+                dp_fs_raw = _const(0.0, pdt)
+            dp_flat, dp_l2_raw, dp_fs_raw, clip_scale = _apply_trust_region_sh(dp_flat, dp_fs_raw)
+            dp = unflatten(dp_flat)
+            if has_cg_mu:
+                p = jax.tree_util.tree_map(lambda param, d: param - lr_p * d, p, dp)
+                new_opt = {"vel": dp, "step": opt_state["step"] + jnp.int32(1)}
+            else:
+                beta = _const(momentum_beta, pdt)
+                vel = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state["vel"], dp)
+                p = jax.tree_util.tree_map(lambda param, v: param - v, p, vel)
+                new_opt = {"vel": vel, "step": opt_state["step"] + jnp.int32(1)}
+
         else:  # optimizer == "streaming_kfac"
-            d_chunks = d_loc.reshape(n_chunks, m)
+            mb_tw = min(m, n_loc_per_tw)
+            while n_loc_per_tw % mb_tw != 0:
+                mb_tw -= 1
+            n_loc_c = n_loc_per_tw // mb_tw
+            inv_loc_w = _const(1.0 / n_loc_per_tw, pdt)
+            inv_ntw = _const(1.0 / n_twists, pdt)
 
-            def kfac_chunk(acc, inp):
-                g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc = acc
-                rc, kc, dc = inp
-                gv, gr, gi, fsq, Aw, Gw, gzr_w, gzi_w = jax.vmap(
-                    lambda rr, kv, de: _kfac_single_walker_stats(
-                        p, rr, kv, de, L, n_e, n_up, atoms, charges, tdt, pdt
+            def kfac_twist_loc(tw_acc, inp_tw):
+                g_tw_acc, A_tw_acc, G_tw_acc, F_tw_acc = tw_acc
+                r_tw, kv_tw, d_tw_i = inp_tw
+                rc_tw = r_tw.reshape(n_loc_c, mb_tw, n_e, 3)
+                dc_tw = d_tw_i.reshape(n_loc_c, mb_tw)
+                kc_mb = jnp.broadcast_to(kv_tw[None, :, :], (mb_tw, kv_tw.shape[0], 3))
+
+                def kfac_chunk(acc, inp):
+                    g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc = acc
+                    rc, dc = inp
+                    gv, gr, gi, fsq, Aw, Gw, gzr_w, gzi_w = jax.vmap(
+                        lambda rr, kv, de: _kfac_single_walker_stats(
+                            p, rr, kv, de, L, n_e, n_up, atoms, charges, tdt, pdt
+                        )
+                    )(rc, kc_mb, dc)
+                    sum0 = lambda x: jnp.sum(x, axis=0)
+                    g_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), g_acc, gv)
+                    gr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gr_acc, gr)
+                    gi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gi_acc, gi)
+                    f_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), f_acc, fsq)
+                    A_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), A_acc, Aw)
+                    G_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), G_acc, Gw)
+                    gzr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzr_acc, gzr_w)
+                    gzi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzi_acc, gzi_w)
+                    return (g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc), None
+
+                gz_zero = {k: jnp.zeros(v.shape[:-1], dtype=pdt) for k, v in opt_state["G"].items()}
+                init_acc = (
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                    jax.tree_util.tree_map(jnp.zeros_like, opt_state["A"]),
+                    jax.tree_util.tree_map(jnp.zeros_like, opt_state["G"]),
+                    gz_zero,
+                    jax.tree_util.tree_map(jnp.zeros_like, gz_zero),
+                )
+                (g_sum, gr_sum, gi_sum, f_sum, A_sum, G_sum, gzr_sum, gzi_sum), _ = lax.scan(
+                    kfac_chunk, init_acc, (rc_tw, dc_tw)
+                )
+                g_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, g_sum)
+                mu_re_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, gr_sum)
+                mu_im_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, gi_sum)
+                fsq_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, f_sum)
+                A_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, A_sum)
+                G_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, G_sum)
+                gzr_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, gzr_sum)
+                gzi_loc = jax.tree_util.tree_map(lambda x: x * inv_loc_w, gzi_sum)
+
+                if n_dev > 1:
+                    g_t = lax.pmean(g_loc, "dev")
+                    mu_re_t = lax.pmean(mu_re_loc, "dev")
+                    mu_im_t = lax.pmean(mu_im_loc, "dev")
+                    fsq_t = lax.pmean(fsq_loc, "dev")
+                    A_t = lax.pmean(A_loc, "dev")
+                    G_t = lax.pmean(G_loc, "dev")
+                    gzr_t = lax.pmean(gzr_loc, "dev")
+                    gzi_t = lax.pmean(gzi_loc, "dev")
+                else:
+                    g_t, mu_re_t, mu_im_t, fsq_t, A_t, G_t, gzr_t, gzi_t = (
+                        g_loc, mu_re_loc, mu_im_loc, fsq_loc, A_loc, G_loc, gzr_loc, gzi_loc
                     )
-                )(rc, kc, dc)
-                sum0 = lambda x: jnp.sum(x, axis=0)
-                g_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), g_acc, gv)
-                gr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gr_acc, gr)
-                gi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gi_acc, gi)
-                f_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), f_acc, fsq)
-                A_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), A_acc, Aw)
-                G_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), G_acc, Gw)
-                gzr_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzr_acc, gzr_w)
-                gzi_acc = jax.tree_util.tree_map(lambda a, b: a + sum0(b), gzi_acc, gzi_w)
-                return (g_acc, gr_acc, gi_acc, f_acc, A_acc, G_acc, gzr_acc, gzi_acc), None
 
-            gz_zero = {k: jnp.zeros(v.shape[:-1], dtype=pdt) for k, v in opt_state["G"].items()}
-            init_acc = (
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
-                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
+                if kfac_centered:
+                    G_centered = {}
+                    for k in G_t.keys():
+                        n_loc_k = _const(kfac_n_loc[k], pdt)
+                        mr_k, mi_k = gzr_t[k], gzi_t[k]
+                        if mr_k.ndim == 1:
+                            corr = n_loc_k * (jnp.outer(mr_k, mr_k) + jnp.outer(mi_k, mi_k))
+                        else:
+                            corr = n_loc_k * (
+                                jnp.einsum("ki,kj->kij", mr_k, mr_k)
+                                + jnp.einsum("ki,kj->kij", mi_k, mi_k)
+                            )
+                        G_centered[k] = G_t[k] - corr
+                    G_t = G_centered
+
+                F_t = jax.tree_util.tree_map(
+                    lambda fs, mr, mi: jnp.maximum(fs - mr ** 2 - mi ** 2, _const(0.0, pdt)),
+                    fsq_t, mu_re_t, mu_im_t,
+                )
+                return (
+                    jax.tree_util.tree_map(lambda a, b: a + b, g_tw_acc, g_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, A_tw_acc, A_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, G_tw_acc, G_t),
+                    jax.tree_util.tree_map(lambda a, b: a + b, F_tw_acc, F_t),
+                ), None
+
+            init_tw_acc = (
                 jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
                 jax.tree_util.tree_map(jnp.zeros_like, opt_state["A"]),
                 jax.tree_util.tree_map(jnp.zeros_like, opt_state["G"]),
-                gz_zero,
-                jax.tree_util.tree_map(jnp.zeros_like, gz_zero),
+                jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=pdt), p),
             )
-            (g_sum, gr_sum, gi_sum, f_sum, A_sum, G_sum, gzr_sum, gzi_sum), _ = lax.scan(
-                kfac_chunk, init_acc, (r_chunks, k_chunks, d_chunks)
+            (g_tw_sum, A_tw_sum, G_tw_sum, F_tw_sum), _ = lax.scan(
+                kfac_twist_loc, init_tw_acc, (w_loc, kvecs_arr, d_loc)
             )
-            inv_loc = _const(1.0 / n_loc_total, pdt)
-            grad_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, g_sum)
-            mu_re_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, gr_sum)
-            mu_im_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, gi_sum)
-            fsq_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, f_sum)
-            A_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, A_sum)
-            G_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, G_sum)
-            gzr_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, gzr_sum)
-            gzi_loc = jax.tree_util.tree_map(lambda x: x * inv_loc, gzi_sum)
+            grad_mean = jax.tree_util.tree_map(lambda x: x * inv_ntw, g_tw_sum)
+            A_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, A_tw_sum)
+            G_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, G_tw_sum)
+            F_diag_cur = jax.tree_util.tree_map(lambda x: x * inv_ntw, F_tw_sum)
 
-            if n_dev > 1:
-                grad_mean = lax.pmean(grad_loc, "dev")
-                mu_re = lax.pmean(mu_re_loc, "dev")
-                mu_im = lax.pmean(mu_im_loc, "dev")
-                fsq_mean = lax.pmean(fsq_loc, "dev")
-                A_cur = lax.pmean(A_loc, "dev")
-                G_cur = lax.pmean(G_loc, "dev")
-                gzr_mean = lax.pmean(gzr_loc, "dev")
-                gzi_mean = lax.pmean(gzi_loc, "dev")
-            else:
-                grad_mean, mu_re, mu_im, fsq_mean, A_cur, G_cur, gzr_mean, gzi_mean = (
-                    grad_loc, mu_re_loc, mu_im_loc, fsq_loc, A_loc, G_loc, gzr_loc, gzi_loc
-                )
-
-            if kfac_centered:
-                G_centered = {}
-                for k in G_cur.keys():
-                    n_loc_k = _const(kfac_n_loc[k], pdt)
-                    mr_k, mi_k = gzr_mean[k], gzi_mean[k]
-                    if mr_k.ndim == 1:
-                        corr = n_loc_k * (jnp.outer(mr_k, mr_k) + jnp.outer(mi_k, mi_k))
-                    else:
-                        corr = n_loc_k * (
-                            jnp.einsum("ki,kj->kij", mr_k, mr_k)
-                            + jnp.einsum("ki,kj->kij", mi_k, mi_k)
-                        )
-                    G_centered[k] = G_cur[k] - corr
-                G_cur = G_centered
-
-            F_diag_cur = jax.tree_util.tree_map(
-                lambda fs, mr, mi: jnp.maximum(fs - mr ** 2 - mi ** 2, _const(0.0, pdt)),
-                fsq_mean, mu_re, mu_im,
-            )
-            dp, new_opt = _kfac_solve_update(
+            dp, new_opt, tr_scale, sq_norm_k = _kfac_solve_update(
                 p, grad_mean, A_cur, G_cur, F_diag_cur, opt_state,
                 damping=kfac_damping, cov_ema_decay=kfac_ema_decay,
-                norm_constraint=kfac_norm_constraint, phys_dtype=pdt,
+                norm_constraint=kfac_norm_constraint, lr=lr_p, phys_dtype=pdt,
             )
-            if return_metrics:
-                dp_flat_k, _ = ravel_pytree(dp)
-                dp_l2_raw = jnp.linalg.norm(dp_flat_k)
-                sq_k = sum(jnp.sum(grad_mean[k].astype(pdt) * dp[k]) for k in p.keys())
-                dp_fs_raw = jnp.sqrt(jnp.maximum(sq_k, _const(0.0, pdt)))
-                clip_scale = _const(1.0, pdt)
+            if max_update_norm is not None or return_metrics:
+                dp_flat_k, unflatten_k = ravel_pytree(dp)
+                dp_l2_post = jnp.linalg.norm(dp_flat_k)
+                dp_l2_raw = dp_l2_post / jnp.maximum(tr_scale, _const(1e-12, pdt))
+                if max_update_norm is not None:
+                    l2_s = jnp.minimum(_const(1.0, pdt), _const(l2_cap, pdt) / (dp_l2_post + _const(1e-8, pdt)))
+                    dp = unflatten_k(dp_flat_k * l2_s)
+                    clip_scale = tr_scale * l2_s
+                else:
+                    clip_scale = tr_scale
+                dp_fs_raw = jnp.sqrt(jnp.maximum(sq_norm_k, _const(0.0, pdt)))
             beta = _const(momentum_beta, pdt)
             vel = jax.tree_util.tree_map(lambda v, d: beta * v + lr_p * d, opt_state["vel"], dp)
             new_opt["vel"] = vel
@@ -3981,10 +4296,11 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
     1. Exact detailed-balance ``core_valence_aniso`` MCMC on multi-shell all-electron systems
        (``Z_max >= 2.5``) with charge-adaptive cutoff ``r_c = 2.25 / Z_heavy_mean`` and ``gamma = 3.2``.
     2. Spectrally faithful natural-gradient preconditioning with exact orthogonal projected
-       momentum (Full-Batch SPRING ``minsr`` with ``minsr_spring_mu=0.85`` in float64 or float32
-       single-buffer 1x-O Jacobian tier when within effective device memory budget, or matrix-free
-       ``streaming_cgsr`` with ``cg_mu=0.85`` beyond budget; or multi-epoch randomized
-       ``streaming_spring`` with ``spring_epochs=3`` when ``prefer_exact=False``).
+       momentum (Full-Batch SPRING ``minsr`` with ``minsr_damping_mode='isotropic'`` and
+       ``minsr_spring_mu=0.85`` in float64 or float32 single-buffer 1x-O Jacobian tier when within
+       effective device memory budget, or matrix-free ``streaming_cgsr`` with ``cg_mu=0.85`` beyond
+       budget; or multi-epoch randomized ``streaming_spring`` on single device / centered
+       ``streaming_kfac`` on multi-device when ``prefer_exact=False``).
     3. Exact Fubini-Study quantum-fidelity trust-region scaling (``clip_mode="fubini_study"``) and
        zero unprojected heavy-ball overshoot (``momentum_beta=0.0``):
        - ``regime="production"`` (default): global fidelity cap ``delta_FS = 0.08``
@@ -4048,7 +4364,8 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
     budget_bytes = budget_gb * (1024.0 ** 3) * n_dev
     jac_bytes_f64 = 2 * n_w * n_params * 8
     jac_bytes_f32 = 2 * n_w * n_params * 4
-    micro_batch = _choose_exact_divisor(n_w, min(16, n_w), min_b=1, max_b=min(32, n_w))
+    n_loc_total = (n_twists * (n_walkers // n_dev)) if (n_dev > 1 and n_walkers % n_dev == 0) else n_w
+    micro_batch = _choose_exact_divisor(n_loc_total, min(16, n_loc_total), min_b=1, max_b=min(32, n_loc_total))
 
     opt_specific = {}
     if prefer_exact:
@@ -4057,7 +4374,8 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
             optimizer = "minsr"
             opt_specific = {
                 "minsr_jac_dtype": None,
-                "minsr_damping_mode": "lm",
+                "minsr_damping_mode": "isotropic",
+                "minsr_iso_damping": 1e-3,
                 "minsr_spring_mu": mu_val,
                 "minsr_gram_precision": None,
             }
@@ -4065,7 +4383,8 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
             optimizer = "minsr"
             opt_specific = {
                 "minsr_jac_dtype": "float32",
-                "minsr_damping_mode": "lm",
+                "minsr_damping_mode": "isotropic",
+                "minsr_iso_damping": 1e-3,
                 "minsr_spring_mu": mu_val,
                 "minsr_gram_precision": None,
             }
@@ -4074,14 +4393,23 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
             opt_specific = {"cg_damping": 1e-3, "cg_iters": 25, "cg_tol": 1e-6, "cg_mu": mu_val}
         momentum_beta = 0.0
     else:
-        optimizer = "streaming_spring"
-        opt_specific = {
-            "spring_damping": 1e-3,
-            "spring_mu": mu_val,
-            "spring_shuffle": True,
-            "spring_relax": 1.0,
-            "spring_epochs": 3,
-        }
+        if n_dev > 1:
+            optimizer = "streaming_kfac"
+            opt_specific = {
+                "kfac_damping": 1e-3,
+                "kfac_ema_decay": 0.95,
+                "kfac_norm_constraint": 1e-3,
+                "kfac_centered": True,
+            }
+        else:
+            optimizer = "streaming_spring"
+            opt_specific = {
+                "spring_damping": 1e-3,
+                "spring_mu": mu_val,
+                "spring_shuffle": True,
+                "spring_relax": 1.0,
+                "spring_epochs": 3,
+            }
         momentum_beta = 0.0
 
     step_kwargs = {
@@ -4108,7 +4436,7 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
         "adapt_factor": burnin_adapt_factor,
     }
     rationale = (
-        f"Z_max={z_max:.1f}, N_e={n_e}, N_w={n_w}, P={n_params}, regime={regime!r}, "
+        f"Z_max={z_max:.1f}, N_e={n_e}, N_w={n_w}, P={n_params}, n_devices={n_dev}, regime={regime!r}, "
         f"effective_budget={budget_gb:.2f} GiB/dev: "
         + f"selected proposal={resolved_prop!r}"
         + (f" (gamma={mcmc_aniso_ratio:.1f}, r_c={mcmc_aniso_rc:.3f} Bohr)" if is_heavy else "")
@@ -4119,6 +4447,8 @@ def recommend_coupled_config(spec, n_devices=1, memory_budget_gb=None, prefer_ex
     return {
         "is_heavy_core_valence": is_heavy,
         "regime": regime,
+        "n_devices": n_dev,
+        "is_sharded": (n_dev > 1),
         "z_max": z_max,
         "n_e": n_e,
         "n_w": n_w,
@@ -4156,11 +4486,13 @@ def make_coupled_vmc_step(spec, micro_batch=None, n_devices=1, memory_budget_gb=
                           prefer_exact=True, regime="production", **overrides):
     """Zero-footgun VMC step constructor pairing sampler, exact SR optimizer, and FS trust region.
 
+    Dispatches automatically to ``make_sharded_vmc_step`` when ``n_devices > 1``.
     Returns ``(step_fn, config)`` where ``config`` is the dictionary produced by
     ``recommend_coupled_config`` (with any explicit ``overrides`` applied).
     """
+    n_dev = int(n_devices)
     cfg = recommend_coupled_config(
-        spec, n_devices=n_devices, memory_budget_gb=memory_budget_gb,
+        spec, n_devices=n_dev, memory_budget_gb=memory_budget_gb,
         prefer_exact=prefer_exact, regime=regime,
     )
     mb = cfg["micro_batch"] if micro_batch is None else int(micro_batch)
@@ -4170,7 +4502,10 @@ def make_coupled_vmc_step(spec, micro_batch=None, n_devices=1, memory_budget_gb=
     cfg["micro_batch"] = mb
     cfg["step_kwargs"] = kwargs
     cfg["optimizer"] = kwargs["optimizer"]
-    step_fn = make_vmc_step(spec, mb, **kwargs)
+    if n_dev > 1:
+        step_fn = make_sharded_vmc_step(spec, mb, n_devices=n_dev, **kwargs)
+    else:
+        step_fn = make_vmc_step(spec, mb, **kwargs)
     return step_fn, cfg
 
 
