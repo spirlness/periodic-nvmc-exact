@@ -233,7 +233,8 @@ def _filter_sharded_kwargs(step_kw):
 
 def build_system_spec(system_name, n_walkers, mode="mixed_fp32", arch=None,
                       n_twists=1, seed=301, mcmc_steps=10, a_bohr=7.674,
-                      rs=1.5, n_real=None, n_rec=None):
+                      rs=1.5, n_real=None, n_rec=None, n_up=None,
+                      envelope_type=None, heg_trans_inv=None):
     """Unified builder for Rock-Salt LiH, 3D HEG, and 1D H-chain systems."""
     arch = dict(ARCH_PRESETS["medium"] if arch is None else arch)
     key = system_name.strip().lower()
@@ -263,6 +264,7 @@ def build_system_spec(system_name, n_walkers, mode="mixed_fp32", arch=None,
             d1=arch["d1"], d2=arch["d2"], n_det=arch["n_det"],
             n_layers=arch["n_layers"], spin_split=arch["spin_split"],
             mcmc_steps=mcmc_steps, twists=twists, n_real=n_real, n_rec=n_rec,
+            n_up=n_up, envelope_type="per_orbital" if envelope_type is None else envelope_type,
         )
     if key.startswith("heg-"):
         n_e = int(key[4:].rstrip("e"))
@@ -272,6 +274,7 @@ def build_system_spec(system_name, n_walkers, mode="mixed_fp32", arch=None,
             n_det=arch["n_det"], n_layers=arch["n_layers"],
             spin_split=arch["spin_split"], mcmc_steps=mcmc_steps,
             n_real=n_real, n_rec=n_rec,
+            n_up=n_up, heg_trans_inv=True if heg_trans_inv is None else bool(heg_trans_inv),
         )
     if key.startswith("hchain-"):
         n_e = int(key[7:].rstrip("e"))
@@ -281,6 +284,7 @@ def build_system_spec(system_name, n_walkers, mode="mixed_fp32", arch=None,
             n_det=arch["n_det"], n_layers=arch["n_layers"],
             spin_split=arch["spin_split"], mcmc_steps=mcmc_steps,
             n_real=n_real, n_rec=n_rec,
+            n_up=n_up, envelope_type="per_orbital" if envelope_type is None else envelope_type,
         )
     raise ValueError(
         f"Unknown system {system_name!r}. Use lih-{{4e,8e,16e,32e,64e,108e,128e}}, "
@@ -1218,9 +1222,18 @@ def cmd_kernel_ablation(args):
     cb = _resolve_coord_arg(args.coord_block)
     compile_only = bool(getattr(args, "compile_only", False))
 
+    try:
+        import paper_ref_baseline as gc_ref
+        has_paper_ref = True
+    except Exception:
+        gc_ref = None
+        has_paper_ref = False
+
     spec = build_system_spec(
         args.system, n_walkers=n_w, mode=args.mode, arch=arch,
         seed=args.seed, mcmc_steps=0, a_bohr=args.a_bohr, rs=args.rs,
+        envelope_type="shared" if has_paper_ref else None,
+        heg_trans_inv=False if has_paper_ref else None,
     )
     p = spec["params"]
     r_all = spec["walkers"][0]
@@ -1231,13 +1244,6 @@ def cmd_kernel_ablation(args):
     tdt, pdt = gc._spec_dtypes(spec)
     n_params = gc.count_params(p)
     n_chunks = n_w // mb
-
-    try:
-        import paper_ref_baseline as gc_ref
-        has_paper_ref = True
-    except Exception:
-        gc_ref = None
-        has_paper_ref = False
 
     def _wrap_mb(el_single):
         @jax.jit
@@ -1617,11 +1623,11 @@ def _run_single_train(args, a_bohr_val, run_tag):
         atoms, charges, ew = spec["atoms"], spec.get("charges"), spec["ewald"]
         n_up = int(spec["n_up"])
         tdt, _ = gc._spec_dtypes(spec)
-        kvecs_arr = spec["kvecs_arr"]
+        kvecs_up_arr, kvecs_dn_arr = gc._spec_kvecs(spec)
         n_tw = int(spec["n_twists"])
 
         log_psi_tw = lambda pp, rr, kv: gc.ref_log_psi_complex(
-            pp, rr, kv, kv, L, n_up, atoms=atoms, trunk_dtype=tdt, phys_dtype=pdt, charges=charges
+            pp, rr, kv[0], kv[1], L, n_up, atoms=atoms, trunk_dtype=tdt, phys_dtype=pdt, charges=charges
         )
         mcmc_tw = gc.make_mcmc_fn(
             log_psi_tw, L, n_w, max(int(args.mcmc_steps), 4), dtype=pdt, micro_batch=mb,
@@ -1632,18 +1638,23 @@ def _run_single_train(args, a_bohr_val, run_tag):
         el_batch_fn, _, _ = gc.make_energy_fn(
             spec, coord_block_size=cb, scan_dets=bool(args.scan_dets), bloch_strategy=bloch_strategy
         )
-        k_flat = jnp.repeat(kvecs_arr, n_w, axis=0)
+        ku_flat = jnp.repeat(kvecs_up_arr, n_w, axis=0)
+        kd_flat = jnp.repeat(kvecs_dn_arr, n_w, axis=0)
         n_chunks = (n_tw * n_w) // mb
 
         @jax.jit
         def infer_one_step(w_in, ss_in, rng_in):
             rng_in, k_m = jax.random.split(rng_in)
-            w_next, ss_next, _ = jax.vmap(mcmc_tw, in_axes=(None, 0, 0, 0, 0))(
-                p_frozen, w_in, kvecs_arr, ss_in, jax.random.split(k_m, n_tw)
+            w_next, ss_next, _ = jax.vmap(mcmc_tw, in_axes=(None, 0, (0, 0), 0, 0))(
+                p_frozen, w_in, (kvecs_up_arr, kvecs_dn_arr), ss_in, jax.random.split(k_m, n_tw)
             )
             r_c = w_next.reshape(n_chunks, mb, n_e, 3)
-            k_c = k_flat.reshape(n_chunks, mb, kvecs_arr.shape[1], 3)
-            _, el_c = jax.lax.scan(lambda _, inp: (None, el_batch_fn(p_frozen, inp[0], inp[1])), None, (r_c, k_c))
+            ku_c = ku_flat.reshape(n_chunks, mb, kvecs_up_arr.shape[1], 3)
+            kd_c = kd_flat.reshape(n_chunks, mb, kvecs_dn_arr.shape[1], 3)
+            _, el_c = jax.lax.scan(
+                lambda _, inp: (None, el_batch_fn(p_frozen, inp[0], inp[1], inp[2])),
+                None, (r_c, ku_c, kd_c),
+            )
             el_re = jnp.real(el_c.reshape(-1)).astype(pdt)
             return w_next, ss_next, rng_in, jnp.mean(el_re) / n_e, jnp.var(el_re) / n_e
 
